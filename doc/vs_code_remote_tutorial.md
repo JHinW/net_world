@@ -8,7 +8,7 @@ This tutorial explains how to deploy `net_world` on a remote Linux host and conn
 ## 1. Prerequisites / 前置条件
 
 - **Local machine / 本地开发机**:
-  - `net_world` binary (built with Go >= 1.27.1). / `net_world` 可执行文件（需 Go >= 1.27.1 编译）。
+  - `net_world` binary (built with Go >= 1.27.4). / `net_world` 可执行文件（需 Go >= 1.27.4 编译）。
   - VS Code with the **Remote - SSH** extension (`ms-vscode-remote.remote-ssh`). / 已安装 **Remote - SSH** 插件的 VS Code。
   - An SSH key pair (e.g., `~/.ssh/id_ed25519` and `~/.ssh/id_ed25519.pub`). / 一对 SSH 密钥（如 `~/.ssh/id_ed25519` 与 `~/.ssh/id_ed25519.pub`）。
 - **Remote machine / 远端目标机**:
@@ -20,8 +20,9 @@ This tutorial explains how to deploy `net_world` on a remote Linux host and conn
 
 ### Step 1: Build & Upload Binary / 第一步：编译并上传二进制
 
-If the remote machine (`linux/amd64`) does not have Go >= 1.27.1 installed, cross-compile locally and upload:  
-若远端机器（`linux/amd64`）未安装 Go >= 1.27.1，可在本地交叉编译后上传：
+If the remote machine (`linux/amd64`) does not have Go >= 1.27.4 installed, cross-compile locally and upload:
+
+若远端机器（`linux/amd64`）未安装 Go >= 1.27.4，可在本地交叉编译后上传：
 
 ```bash
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o net_world-linux-amd64 .

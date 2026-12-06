@@ -4,7 +4,7 @@
 
 ## 环境要求
 
-- **Go >= 1.27.1**（由 [go.mod](go.mod) 及 `github.com/tailscale/tailcat@v0.7.0` 要求）
+- **Go >= 1.27.4**（由 [go.mod](go.mod) 及 `github.com/tailscale/tailcat@v0.8.0` 要求）
 
 ## 快速开始
 

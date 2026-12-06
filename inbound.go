@@ -162,8 +162,12 @@ func (g *InboundGateway) Start(ctx context.Context) (tailcat.Addr, error) {
 			Region:              reg,
 			ServedTCPPorts:      servedPorts,
 		}
-		for _, k := range allowedClients {
-			srv.AddAllowedClient(k)
+		if len(allowedClients) > 0 {
+			var allow tailcat.KeySet
+			for _, k := range allowedClients {
+				allow.Add(k)
+			}
+			srv.AllowClient = allow.Contains
 		}
 
 		var builtinSSHHandler func(net.Conn)
@@ -292,5 +296,3 @@ func parseServedPorts(localPort uint16, sshMode string, extraSpec string) ([]fil
 		return false
 	}
 }
-
-
