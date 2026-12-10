@@ -15,6 +15,9 @@ import (
 	"tailscale.com/types/logger"
 )
 
+// buildVersion is overridden via -ldflags "-X main.buildVersion=<tag>+<commit>".
+var buildVersion = "v0.0.0-dev"
+
 // BridgeApp [Application Layer] orchestrates IdentityVault, InboundGateway, OutboundMultiplexer,
 // and StandaloneClient to run the unified single-process Tailcat Mesh gateway or execute standalone client subcommands.
 type BridgeApp struct {
@@ -274,7 +277,7 @@ func main() {
 			printUsage()
 			return
 		case arg == "version" || arg == "--version":
-			fmt.Println("v0.7.0-mesh-bridge")
+			fmt.Println(buildVersion)
 			return
 		default:
 			if !strings.HasPrefix(arg, "-") {
