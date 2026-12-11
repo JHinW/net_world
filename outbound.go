@@ -131,16 +131,22 @@ func (p *PeerConnection) readJSONLineLocked(deadline time.Time) (map[string]any,
 	}
 	_ = p.conn.SetReadDeadline(deadline)
 	for {
-		line, err := p.reader.ReadString('\n')
+		raw, err := ReadLine(p.reader, MaxJSONLineBytes)
 		if err != nil {
+			if err == ErrLineTooLong {
+				// 流位置已停在巨行中间，继续读必然误帧：断连而非重同步
+				p.Logf("mesh: peer frame oversize, dropping connection")
+				p.closeConnLocked()
+			}
 			return nil, err
 		}
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimSpace(string(raw))
 		if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
 			continue
 		}
 		var evt map[string]any
 		if err := json.Unmarshal([]byte(trimmed), &evt); err != nil {
+			badLines.Add(1)
 			continue
 		}
 		return evt, nil
@@ -346,7 +352,14 @@ func (m *OutboundMultiplexer) getPeer(tcAddr string, remotePort uint16) *PeerCon
 
 // Emit writes a JSONL event to stdout safely across concurrent goroutines.
 func (m *OutboundMultiplexer) Emit(obj map[string]any) {
-	raw, err := json.Marshal(obj)
+	out := make(map[string]any, len(obj)+1)
+	for k, v := range obj {
+		out[k] = v
+	}
+	if _, ok := out["protocol_version"]; !ok {
+		out["protocol_version"] = ProtocolVersion
+	}
+	raw, err := json.Marshal(out)
 	if err != nil {
 		return
 	}
@@ -358,16 +371,28 @@ func (m *OutboundMultiplexer) Emit(obj map[string]any) {
 
 // ServeStdio reads JSONL multiplexed commands from in until EOF and dispatches each in a goroutine.
 func (m *OutboundMultiplexer) ServeStdio(in io.Reader) {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	reader := bufio.NewReaderSize(in, 64*1024)
 	var wg sync.WaitGroup
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for {
+		raw, err := ReadLine(reader, MaxJSONLineBytes)
+		if err != nil {
+			if err == ErrLineTooLong {
+				// stdin 来自可信宿主：丢弃巨行剩余部分后重同步，不杀进程
+				m.Logf("mesh: stdin frame oversize, discarding remainder")
+				if derr := DiscardLine(reader, MaxJSONLineBytes); derr != nil {
+					break
+				}
+				continue
+			}
+			break
+		}
+		line := strings.TrimSpace(string(raw))
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
 		}
 		var msg map[string]any
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			badLines.Add(1)
 			continue
 		}
 		wg.Add(1)
@@ -377,6 +402,8 @@ func (m *OutboundMultiplexer) ServeStdio(in io.Reader) {
 		}(msg)
 	}
 	wg.Wait()
+	bad, over := FramingStats()
+	m.Logf("mesh: stdin closed (bad_lines=%d oversize_lines=%d)", bad, over)
 }
 
 func (m *OutboundMultiplexer) handleCommand(msg map[string]any) {
