@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,10 +33,33 @@ type BridgeApp struct {
 	SSHAuthorizedKeysSpec string
 	AllowedClientsSpec    string
 	ControlPort           uint16
+	LogFile               string
+	LogMaxBytes           int64
+	LogBackups            int
 	Verbose               bool
+	logOnce               sync.Once
+	logWriter             *RotateWriter
 }
 
 func (a *BridgeApp) logf() logger.Logf {
+	if a.LogFile != "" {
+		a.logOnce.Do(func() {
+			w, err := NewRotateWriter(a.LogFile, a.LogMaxBytes, a.LogBackups)
+			if err != nil {
+				log.Printf("mesh: log-file open failed: %v", err)
+				return
+			}
+			a.logWriter = w
+		})
+		if a.logWriter != nil {
+			return func(format string, args ...any) {
+				fmt.Fprintf(a.logWriter, format+"\n", args...)
+				if a.Verbose {
+					log.Printf(format, args...)
+				}
+			}
+		}
+	}
 	if a.Verbose {
 		return log.Printf
 	}
@@ -135,6 +159,18 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	}
 }
 
+func parseInt64Arg(raw string, defaultVal int64) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultVal
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return defaultVal
+	}
+	return v
+}
+
 func parsePortArg(raw string, defaultPort uint16) uint16 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -168,6 +204,9 @@ Flags:
   --addr-file=<path|tcp:host:port>   Write active server tailcat address to file or TCP endpoint
   --serve-ports=<ports|range|all>    Extra local TCP ports to expose (or via TAILCAT_SERVE_PORTS)
   --control-port=<port>              Local JSONL mux control socket for an independently supervised bridge (or TAILCAT_CONTROL_PORT)
+  --log-file=<path>                  Append bridge logs to this file with rotation (or TAILCAT_LOG_FILE); no shell redirection needed
+  --log-max-bytes=<n>                Rotate --log-file past this size (default 5242880)
+  --log-backups=<n>                  Keep this many rotated files (default 3)
   --ssh-mode=<builtin|local|off>     Inbound SSH server mode on port 22 (default: builtin)
   --ssh-authorized-keys=<sources>    Comma-separated authorized_keys paths, pubkeys, or user@github
   --allow=<nodekeys>                 Comma-separated allowed client node public keys (nodekey:...)
@@ -196,6 +235,9 @@ func main() {
 		sshPortFlag       string
 		sshConfigPathFlag string
 		controlPortFlag   string
+		logFileFlag       string
+		logMaxBytesFlag   string
+		logBackupsFlag    string
 		writeConfigFlag   bool
 		verbose           bool
 		fixedRegion       bool
@@ -237,6 +279,12 @@ func main() {
 			addrFileFlag = strings.TrimPrefix(arg, "--addr-file=")
 		case strings.HasPrefix(arg, "--control-port="):
 			controlPortFlag = strings.TrimPrefix(arg, "--control-port=")
+		case strings.HasPrefix(arg, "--log-file="):
+			logFileFlag = strings.TrimPrefix(arg, "--log-file=")
+		case strings.HasPrefix(arg, "--log-max-bytes="):
+			logMaxBytesFlag = strings.TrimPrefix(arg, "--log-max-bytes=")
+		case strings.HasPrefix(arg, "--log-backups="):
+			logBackupsFlag = strings.TrimPrefix(arg, "--log-backups=")
 		case strings.HasPrefix(arg, "--serve-ports="):
 			servePortsFlag = strings.TrimPrefix(arg, "--serve-ports=")
 		case arg == "--serve-ports" && i+1 < len(os.Args):
@@ -330,6 +378,9 @@ func main() {
 		SSHAuthorizedKeysSpec: sshAuthKeysFlag,
 		AllowedClientsSpec:    allowClientsFlag,
 		ControlPort:           parsePortArg(cmp.Or(controlPortFlag, os.Getenv("TAILCAT_CONTROL_PORT")), 0),
+		LogFile:               cmp.Or(logFileFlag, os.Getenv("TAILCAT_LOG_FILE")),
+		LogMaxBytes:           parseInt64Arg(logMaxBytesFlag, 5*1024*1024),
+		LogBackups:            int(parseInt64Arg(logBackupsFlag, 3)),
 		Verbose:               verbose,
 	}
 
