@@ -81,7 +81,26 @@ func (a *BridgeApp) standaloneClient() *StandaloneClient {
 // 2. Runs OutboundMultiplexer on stdin/stdout to multiplex outbound peer connections in-memory;
 // 3. Automatically terminates when stdin closes (parent process exit) or on SIGINT/SIGTERM.
 func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
+	if localPort == BridgeEndpointPort {
+		return fmt.Errorf("legacy app port conflicts with bridge endpoint port %d", BridgeEndpointPort)
+	}
+	nodeID := strings.TrimSpace(os.Getenv("MESH_NODE_ID"))
+	if nodeID == "" {
+		if host, err := os.Hostname(); err == nil {
+			nodeID = strings.TrimSpace(host)
+		}
+	}
+	registry := NewAppRegistry(
+		nodeID,
+		parseIntArg(os.Getenv("TAILCAT_TASK_QUEUE_MAX"), DefaultTaskQueueMax),
+		time.Duration(parseIntArg(os.Getenv("TAILCAT_TASK_QUEUE_TTL_SECONDS"), int(DefaultTaskQueueTTL/time.Second)))*time.Second,
+		a.logf(),
+	)
+	registry.taskTimeout = time.Duration(parseIntArg(os.Getenv("TAILCAT_TASK_TIMEOUT_SECONDS"), int(DefaultTaskTimeout/time.Second))) * time.Second
+	endpoint := NewBridgeEndpoint(os.Getenv("MESH_SHARED_TOKEN"), registry, a.logf())
+
 	inbound := NewInboundGateway(a.Vault, a.ServerKeyPath, localPort, a.AddrFile, a.logf())
+	inbound.Endpoint = endpoint
 	if a.ServePortsSpec != "" {
 		inbound.ServePortsSpec = a.ServePortsSpec
 	}
@@ -134,7 +153,7 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 			return fmt.Errorf("control listener: %w", err)
 		}
 		defer ln.Close()
-		go ServeControl(ln, a.Vault, clientPriv, a.logf())
+		go ServeControlWithApp(ln, a.Vault, clientPriv, registry, a.logf())
 		a.logf()("mesh: control socket listening on 127.0.0.1:%d", a.ControlPort)
 	}
 
@@ -166,6 +185,18 @@ func parseInt64Arg(raw string, defaultVal int64) int64 {
 	}
 	v, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || v < 0 {
+		return defaultVal
+	}
+	return v
+}
+
+func parseIntArg(raw string, defaultVal int) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultVal
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 {
 		return defaultVal
 	}
 	return v
@@ -500,4 +531,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-

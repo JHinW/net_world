@@ -30,6 +30,7 @@ type InboundGateway struct {
 	SSHMode               string
 	SSHAuthorizedKeysSpec string
 	AllowedClientsSpec    string
+	Endpoint              *BridgeEndpoint
 	Logf                  logger.Logf
 
 	servers    []*tailcat.Server
@@ -172,6 +173,9 @@ func (g *InboundGateway) Start(ctx context.Context) (tailcat.Addr, error) {
 		}
 
 		srv.OnTCP = func(port uint16) func(net.Conn) {
+			if port == BridgeEndpointPort && g.Endpoint != nil {
+				return g.Endpoint.HandleConn
+			}
 			if port == g.LocalPort {
 				return proxyToLocal(localTarget)
 			}
@@ -236,15 +240,20 @@ func (g *InboundGateway) Close() error {
 // parseServedPorts parses TAILCAT_SERVE_PORTS (comma-separated ports, port ranges like 8000-8010, or "all"/"*")
 // and returns the combined filter.PortRange slice plus a matcher for extra proxied TCP ports.
 func parseServedPorts(localPort uint16, sshMode string, extraSpec string) ([]filter.PortRange, func(uint16) bool) {
-	served := []filter.PortRange{
-		{First: localPort, Last: localPort},
-	}
-	if sshMode != "off" && localPort != 22 {
-		served = []filter.PortRange{
-			{First: 22, Last: 22},
-			{First: localPort, Last: localPort},
+	served := []filter.PortRange{}
+	addServed := func(port uint16) {
+		for _, r := range served {
+			if r.First == port && r.Last == port {
+				return
+			}
 		}
+		served = append(served, filter.PortRange{First: port, Last: port})
 	}
+	if sshMode != "off" {
+		addServed(22)
+	}
+	addServed(localPort)
+	addServed(BridgeEndpointPort)
 
 	var extraRanges []filter.PortRange
 	serveAll := false
