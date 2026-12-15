@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -30,6 +31,7 @@ type BridgeApp struct {
 	SSHMode               string
 	SSHAuthorizedKeysSpec string
 	AllowedClientsSpec    string
+	ControlPort           uint16
 	Verbose               bool
 }
 
@@ -102,11 +104,23 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	mux := NewOutboundMultiplexer(a.Vault, clientPriv, os.Stdout, a.logf())
 	defer mux.CloseAll()
 
+	if a.ControlPort > 0 {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", a.ControlPort))
+		if err != nil {
+			return fmt.Errorf("control listener: %w", err)
+		}
+		defer ln.Close()
+		go ServeControl(ln, a.Vault, clientPriv, a.logf())
+		a.logf()("mesh: control socket listening on 127.0.0.1:%d", a.ControlPort)
+	}
+
 	done := make(chan struct{})
-	go func() {
-		mux.ServeStdio(os.Stdin)
-		close(done)
-	}()
+	if a.ControlPort == 0 {
+		go func() {
+			mux.ServeStdio(os.Stdin)
+			close(done)
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -153,6 +167,7 @@ Flags:
   --client-key=<path|name>           Client identity key path or name
   --addr-file=<path|tcp:host:port>   Write active server tailcat address to file or TCP endpoint
   --serve-ports=<ports|range|all>    Extra local TCP ports to expose (or via TAILCAT_SERVE_PORTS)
+  --control-port=<port>              Local JSONL mux control socket for an independently supervised bridge (or TAILCAT_CONTROL_PORT)
   --ssh-mode=<builtin|local|off>     Inbound SSH server mode on port 22 (default: builtin)
   --ssh-authorized-keys=<sources>    Comma-separated authorized_keys paths, pubkeys, or user@github
   --allow=<nodekeys>                 Comma-separated allowed client node public keys (nodekey:...)
@@ -180,6 +195,7 @@ func main() {
 		bindAddrFlag      string
 		sshPortFlag       string
 		sshConfigPathFlag string
+		controlPortFlag   string
 		writeConfigFlag   bool
 		verbose           bool
 		fixedRegion       bool
@@ -219,6 +235,8 @@ func main() {
 			clientKeyFlag = os.Args[i]
 		case strings.HasPrefix(arg, "--addr-file="):
 			addrFileFlag = strings.TrimPrefix(arg, "--addr-file=")
+		case strings.HasPrefix(arg, "--control-port="):
+			controlPortFlag = strings.TrimPrefix(arg, "--control-port=")
 		case strings.HasPrefix(arg, "--serve-ports="):
 			servePortsFlag = strings.TrimPrefix(arg, "--serve-ports=")
 		case arg == "--serve-ports" && i+1 < len(os.Args):
@@ -311,6 +329,7 @@ func main() {
 		SSHMode:               sshModeFlag,
 		SSHAuthorizedKeysSpec: sshAuthKeysFlag,
 		AllowedClientsSpec:    allowClientsFlag,
+		ControlPort:           parsePortArg(cmp.Or(controlPortFlag, os.Getenv("TAILCAT_CONTROL_PORT")), 0),
 		Verbose:               verbose,
 	}
 
