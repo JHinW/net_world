@@ -5,10 +5,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,10 +32,34 @@ type BridgeApp struct {
 	SSHMode               string
 	SSHAuthorizedKeysSpec string
 	AllowedClientsSpec    string
+	ControlPort           uint16
+	LogFile               string
+	LogMaxBytes           int64
+	LogBackups            int
 	Verbose               bool
+	logOnce               sync.Once
+	logWriter             *RotateWriter
 }
 
 func (a *BridgeApp) logf() logger.Logf {
+	if a.LogFile != "" {
+		a.logOnce.Do(func() {
+			w, err := NewRotateWriter(a.LogFile, a.LogMaxBytes, a.LogBackups)
+			if err != nil {
+				log.Printf("mesh: log-file open failed: %v", err)
+				return
+			}
+			a.logWriter = w
+		})
+		if a.logWriter != nil {
+			return func(format string, args ...any) {
+				fmt.Fprintf(a.logWriter, format+"\n", args...)
+				if a.Verbose {
+					log.Printf(format, args...)
+				}
+			}
+		}
+	}
 	if a.Verbose {
 		return log.Printf
 	}
@@ -55,7 +81,26 @@ func (a *BridgeApp) standaloneClient() *StandaloneClient {
 // 2. Runs OutboundMultiplexer on stdin/stdout to multiplex outbound peer connections in-memory;
 // 3. Automatically terminates when stdin closes (parent process exit) or on SIGINT/SIGTERM.
 func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
+	if localPort == BridgeEndpointPort {
+		return fmt.Errorf("legacy app port conflicts with bridge endpoint port %d", BridgeEndpointPort)
+	}
+	nodeID := strings.TrimSpace(os.Getenv("MESH_NODE_ID"))
+	if nodeID == "" {
+		if host, err := os.Hostname(); err == nil {
+			nodeID = strings.TrimSpace(host)
+		}
+	}
+	registry := NewAppRegistry(
+		nodeID,
+		parseIntArg(os.Getenv("TAILCAT_TASK_QUEUE_MAX"), DefaultTaskQueueMax),
+		time.Duration(parseIntArg(os.Getenv("TAILCAT_TASK_QUEUE_TTL_SECONDS"), int(DefaultTaskQueueTTL/time.Second)))*time.Second,
+		a.logf(),
+	)
+	registry.taskTimeout = time.Duration(parseIntArg(os.Getenv("TAILCAT_TASK_TIMEOUT_SECONDS"), int(DefaultTaskTimeout/time.Second))) * time.Second
+	endpoint := NewBridgeEndpoint(os.Getenv("MESH_SHARED_TOKEN"), registry, a.logf())
+
 	inbound := NewInboundGateway(a.Vault, a.ServerKeyPath, localPort, a.AddrFile, a.logf())
+	inbound.Endpoint = endpoint
 	if a.ServePortsSpec != "" {
 		inbound.ServePortsSpec = a.ServePortsSpec
 	}
@@ -102,11 +147,23 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	mux := NewOutboundMultiplexer(a.Vault, clientPriv, os.Stdout, a.logf())
 	defer mux.CloseAll()
 
+	if a.ControlPort > 0 {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", a.ControlPort))
+		if err != nil {
+			return fmt.Errorf("control listener: %w", err)
+		}
+		defer ln.Close()
+		go ServeControlWithApp(ln, a.Vault, clientPriv, registry, a.logf())
+		a.logf()("mesh: control socket listening on 127.0.0.1:%d", a.ControlPort)
+	}
+
 	done := make(chan struct{})
-	go func() {
-		mux.ServeStdio(os.Stdin)
-		close(done)
-	}()
+	if a.ControlPort == 0 {
+		go func() {
+			mux.ServeStdio(os.Stdin)
+			close(done)
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -119,6 +176,30 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func parseInt64Arg(raw string, defaultVal int64) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultVal
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return defaultVal
+	}
+	return v
+}
+
+func parseIntArg(raw string, defaultVal int) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultVal
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 {
+		return defaultVal
+	}
+	return v
 }
 
 func parsePortArg(raw string, defaultPort uint16) uint16 {
@@ -153,6 +234,10 @@ Flags:
   --client-key=<path|name>           Client identity key path or name
   --addr-file=<path|tcp:host:port>   Write active server tailcat address to file or TCP endpoint
   --serve-ports=<ports|range|all>    Extra local TCP ports to expose (or via TAILCAT_SERVE_PORTS)
+  --control-port=<port>              Local JSONL mux control socket for an independently supervised bridge (or TAILCAT_CONTROL_PORT)
+  --log-file=<path>                  Append bridge logs to this file with rotation (or TAILCAT_LOG_FILE); no shell redirection needed
+  --log-max-bytes=<n>                Rotate --log-file past this size (default 5242880)
+  --log-backups=<n>                  Keep this many rotated files (default 3)
   --ssh-mode=<builtin|local|off>     Inbound SSH server mode on port 22 (default: builtin)
   --ssh-authorized-keys=<sources>    Comma-separated authorized_keys paths, pubkeys, or user@github
   --allow=<nodekeys>                 Comma-separated allowed client node public keys (nodekey:...)
@@ -180,6 +265,10 @@ func main() {
 		bindAddrFlag      string
 		sshPortFlag       string
 		sshConfigPathFlag string
+		controlPortFlag   string
+		logFileFlag       string
+		logMaxBytesFlag   string
+		logBackupsFlag    string
 		writeConfigFlag   bool
 		verbose           bool
 		fixedRegion       bool
@@ -219,6 +308,14 @@ func main() {
 			clientKeyFlag = os.Args[i]
 		case strings.HasPrefix(arg, "--addr-file="):
 			addrFileFlag = strings.TrimPrefix(arg, "--addr-file=")
+		case strings.HasPrefix(arg, "--control-port="):
+			controlPortFlag = strings.TrimPrefix(arg, "--control-port=")
+		case strings.HasPrefix(arg, "--log-file="):
+			logFileFlag = strings.TrimPrefix(arg, "--log-file=")
+		case strings.HasPrefix(arg, "--log-max-bytes="):
+			logMaxBytesFlag = strings.TrimPrefix(arg, "--log-max-bytes=")
+		case strings.HasPrefix(arg, "--log-backups="):
+			logBackupsFlag = strings.TrimPrefix(arg, "--log-backups=")
 		case strings.HasPrefix(arg, "--serve-ports="):
 			servePortsFlag = strings.TrimPrefix(arg, "--serve-ports=")
 		case arg == "--serve-ports" && i+1 < len(os.Args):
@@ -311,6 +408,10 @@ func main() {
 		SSHMode:               sshModeFlag,
 		SSHAuthorizedKeysSpec: sshAuthKeysFlag,
 		AllowedClientsSpec:    allowClientsFlag,
+		ControlPort:           parsePortArg(cmp.Or(controlPortFlag, os.Getenv("TAILCAT_CONTROL_PORT")), 0),
+		LogFile:               cmp.Or(logFileFlag, os.Getenv("TAILCAT_LOG_FILE")),
+		LogMaxBytes:           parseInt64Arg(logMaxBytesFlag, 5*1024*1024),
+		LogBackups:            int(parseInt64Arg(logBackupsFlag, 3)),
 		Verbose:               verbose,
 	}
 
@@ -430,4 +531,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-

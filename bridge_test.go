@@ -196,16 +196,25 @@ func TestStandaloneClientSSHProxyAndForwardParsing(t *testing.T) {
 }
 
 func TestParseServedPorts(t *testing.T) {
-	// Default empty spec: only SSH (22) and LocalPort (19100)
+	// Default empty spec: SSH (22), LocalPort (19100) and the bridge endpoint (19101)
 	ranges, allows := parseServedPorts(19100, "builtin", "")
-	if len(ranges) != 2 || allows(18733) {
-		t.Fatalf("expected only 22 and 19100 when empty, got ranges=%+v, allows(18733)=%v", ranges, allows(18733))
+	if len(ranges) != 3 || allows(18733) {
+		t.Fatalf("expected only 22, 19100 and 19101 when empty, got ranges=%+v, allows(18733)=%v", ranges, allows(18733))
+	}
+	seen := map[uint16]bool{}
+	for _, r := range ranges {
+		if r.First == r.Last {
+			seen[r.First] = true
+		}
+	}
+	if !seen[22] || !seen[19100] || !seen[19101] {
+		t.Fatalf("expected served ports 22,19100,19101, got %+v", ranges)
 	}
 
 	// Single and range ports in TAILCAT_SERVE_PORTS
 	ranges, allows = parseServedPorts(19100, "builtin", "18733, 8080-8082")
-	if len(ranges) != 4 {
-		t.Fatalf("expected 4 port ranges, got %+v", ranges)
+	if len(ranges) != 5 {
+		t.Fatalf("expected 5 port ranges, got %+v", ranges)
 	}
 	if !allows(18733) || !allows(8080) || !allows(8081) || !allows(8082) || allows(9090) {
 		t.Fatalf("unexpected port matcher behavior for '18733, 8080-8082'")
