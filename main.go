@@ -33,6 +33,10 @@ type BridgeApp struct {
 	SSHAuthorizedKeysSpec string
 	AllowedClientsSpec    string
 	ControlPort           uint16
+	GatewayListen         string
+	GatewayPeers          string
+	GatewayPorts          string
+	GatewayToken          string
 	LogFile               string
 	LogMaxBytes           int64
 	LogBackups            int
@@ -83,6 +87,15 @@ func (a *BridgeApp) standaloneClient() *StandaloneClient {
 func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	if localPort == BridgeEndpointPort {
 		return fmt.Errorf("legacy app port conflicts with bridge endpoint port %d", BridgeEndpointPort)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	gateway, err := a.startTransportGateway()
+	if err != nil {
+		return err
+	}
+	if gateway != nil {
+		defer gateway.Close()
 	}
 	nodeID := strings.TrimSpace(os.Getenv("MESH_NODE_ID"))
 	if nodeID == "" {
@@ -167,8 +180,15 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	var gatewayErrors <-chan error
+	if gateway != nil {
+		gatewayErrors = gateway.errors
+	}
 
 	select {
+	case <-gatewayErrors:
+		return fmt.Errorf("transport gateway listener stopped")
 	case <-done:
 		return nil
 	case <-sigCh:
@@ -235,6 +255,10 @@ Flags:
   --addr-file=<path|tcp:host:port>   Write active server tailcat address to file or TCP endpoint
   --serve-ports=<ports|range|all>    Extra local TCP ports to expose (or via TAILCAT_SERVE_PORTS)
   --control-port=<port>              Local JSONL mux control socket for an independently supervised bridge (or TAILCAT_CONTROL_PORT)
+  --gateway-listen=<loopback:port>   Optional HTTP/CONNECT gateway (or TAILCAT_GATEWAY_LISTEN); disabled by default
+  --gateway-peers=<alias=tc,...>     Exact gateway peer registry (or TAILCAT_GATEWAY_PEERS)
+  --gateway-ports=<port,...>         Required outbound port allowlist (or TAILCAT_GATEWAY_PORTS)
+                                     Token via TAILCAT_GATEWAY_TOKEN only; never pass credentials as flags
   --log-file=<path>                  Append bridge logs to this file with rotation (or TAILCAT_LOG_FILE); no shell redirection needed
   --log-max-bytes=<n>                Rotate --log-file past this size (default 5242880)
   --log-backups=<n>                  Keep this many rotated files (default 3)
@@ -266,6 +290,9 @@ func main() {
 		sshPortFlag       string
 		sshConfigPathFlag string
 		controlPortFlag   string
+		gatewayListenFlag string
+		gatewayPeersFlag  string
+		gatewayPortsFlag  string
 		logFileFlag       string
 		logMaxBytesFlag   string
 		logBackupsFlag    string
@@ -308,6 +335,12 @@ func main() {
 			clientKeyFlag = os.Args[i]
 		case strings.HasPrefix(arg, "--addr-file="):
 			addrFileFlag = strings.TrimPrefix(arg, "--addr-file=")
+		case strings.HasPrefix(arg, "--gateway-listen="):
+			gatewayListenFlag = strings.TrimPrefix(arg, "--gateway-listen=")
+		case strings.HasPrefix(arg, "--gateway-peers="):
+			gatewayPeersFlag = strings.TrimPrefix(arg, "--gateway-peers=")
+		case strings.HasPrefix(arg, "--gateway-ports="):
+			gatewayPortsFlag = strings.TrimPrefix(arg, "--gateway-ports=")
 		case strings.HasPrefix(arg, "--control-port="):
 			controlPortFlag = strings.TrimPrefix(arg, "--control-port=")
 		case strings.HasPrefix(arg, "--log-file="):
@@ -409,6 +442,10 @@ func main() {
 		SSHAuthorizedKeysSpec: sshAuthKeysFlag,
 		AllowedClientsSpec:    allowClientsFlag,
 		ControlPort:           parsePortArg(cmp.Or(controlPortFlag, os.Getenv("TAILCAT_CONTROL_PORT")), 0),
+		GatewayListen:         cmp.Or(gatewayListenFlag, os.Getenv("TAILCAT_GATEWAY_LISTEN")),
+		GatewayPeers:          cmp.Or(gatewayPeersFlag, os.Getenv("TAILCAT_GATEWAY_PEERS")),
+		GatewayPorts:          cmp.Or(gatewayPortsFlag, os.Getenv("TAILCAT_GATEWAY_PORTS")),
+		GatewayToken:          os.Getenv("TAILCAT_GATEWAY_TOKEN"),
 		LogFile:               cmp.Or(logFileFlag, os.Getenv("TAILCAT_LOG_FILE")),
 		LogMaxBytes:           parseInt64Arg(logMaxBytesFlag, 5*1024*1024),
 		LogBackups:            int(parseInt64Arg(logBackupsFlag, 3)),

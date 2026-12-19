@@ -1,0 +1,748 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/tailcfg"
+)
+
+// All client dials are injected; no test starts a Tailcat network stack.
+type tcpTestClient struct {
+	dial      func(context.Context, uint16) (net.Conn, error)
+	closeErr  error
+	calls     atomic.Int32
+	active    atomic.Int32
+	maxActive atomic.Int32
+	closes    atomic.Int32
+	closeRace atomic.Bool
+}
+
+func (c *tcpTestClient) DialTCPPort(ctx context.Context, port uint16) (net.Conn, error) {
+	c.calls.Add(1)
+	active := c.active.Add(1)
+	defer c.active.Add(-1)
+	for old := c.maxActive.Load(); active > old; old = c.maxActive.Load() {
+		if c.maxActive.CompareAndSwap(old, active) {
+			break
+		}
+	}
+	return c.dial(ctx, port)
+}
+
+func (c *tcpTestClient) Close() error {
+	if c.active.Load() != 0 {
+		c.closeRace.Store(true)
+	}
+	c.closes.Add(1)
+	return c.closeErr
+}
+
+type tcpTestAddr string
+
+func (a tcpTestAddr) Network() string { return "tcp" }
+func (a tcpTestAddr) String() string  { return string(a) }
+
+type tcpTestConn struct {
+	closed     chan struct{}
+	once       sync.Once
+	closes     atomic.Int32
+	reads      atomic.Int32
+	writes     atomic.Int32
+	halfReads  atomic.Int32
+	halfWrites atomic.Int32
+	err        error
+}
+
+func tcpNewTestConn() *tcpTestConn { return &tcpTestConn{closed: make(chan struct{})} }
+func (c *tcpTestConn) Read(b []byte) (int, error) {
+	c.reads.Add(1)
+	if c.err != nil {
+		return 0, c.err
+	}
+	return 0, io.EOF
+}
+func (c *tcpTestConn) Write(b []byte) (int, error) {
+	c.writes.Add(1)
+	if c.err != nil {
+		return 0, c.err
+	}
+	return len(b), nil
+}
+func (c *tcpTestConn) Close() error {
+	c.closes.Add(1)
+	c.once.Do(func() { close(c.closed) })
+	return c.err
+}
+func (c *tcpTestConn) LocalAddr() net.Addr              { return tcpTestAddr("local") }
+func (c *tcpTestConn) RemoteAddr() net.Addr             { return tcpTestAddr("remote") }
+func (c *tcpTestConn) SetDeadline(time.Time) error      { return c.err }
+func (c *tcpTestConn) SetReadDeadline(time.Time) error  { return c.err }
+func (c *tcpTestConn) SetWriteDeadline(time.Time) error { return c.err }
+func (c *tcpTestConn) CloseRead() error                 { c.halfReads.Add(1); return c.err }
+func (c *tcpTestConn) CloseWrite() error                { c.halfWrites.Add(1); return c.err }
+
+func tcpTestTarget(t *testing.T, regions int) TransportTarget {
+	t.Helper()
+	pk := tailcat.NewPrivateKey()
+	for i := 0; i < regions; i++ {
+		pk.Public.Region = append(pk.Public.Region, &tailcfg.DERPRegion{
+			RegionID: tailcfg.DERPRegionID(i + 1),
+			Nodes:    []*tailcfg.DERPNode{{HostName: fmt.Sprintf("relay-%d.invalid", i)}},
+		})
+	}
+	return TransportTarget{Node: string(pk.Public.Addr()), Port: 8080}
+}
+
+func tcpTestDialer(t *testing.T, maxPeers int, factory func(tailcat.Addr) (tailcatTCPClient, error)) *TailcatTCPDialer {
+	t.Helper()
+	d := NewTailcatTCPDialer(&IdentityVault{}, maxPeers)
+	d.newClient = factory
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+func tcpAwait[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatal("transport operation did not finish")
+		var zero T
+		return zero
+	}
+}
+
+func tcpAssertSafe(t *testing.T, err error, secrets ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		for _, secret := range secrets {
+			if secret != "" && strings.Contains(fmt.Sprintf("%+v", cause), secret) {
+				t.Fatal("transport error exposed a secret")
+			}
+		}
+	}
+}
+
+func TestTCPTransportDefaultEphemeralIdentity(t *testing.T) {
+	vault := &IdentityVault{DERPMapURL: "https://offline.invalid/map"}
+	d := NewTailcatTCPDialer(vault, 2)
+	defer d.Close()
+	target := tcpTestTarget(t, 2)
+	candidates, err := vault.ParseCandidateAddrs(target.Node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := d.newClient(candidates[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.newClient(candidates[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	defer second.Close()
+	a, b := first.(*tailcat.Client), second.(*tailcat.Client)
+	if a.Key.IsZero() || b.Key.IsZero() || a.Key.Equal(b.Key) {
+		t.Fatal("candidate clients need distinct dedicated ephemeral keys")
+	}
+	if a.Server != candidates[0] || b.Server != candidates[1] || a.DERPMapURL != vault.DERPMapURL || a.Logf == nil {
+		t.Fatal("default factory did not use vault configuration")
+	}
+	var logs strings.Builder
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	a.Logf("secret should be discarded")
+	if logs.Len() != 0 {
+		t.Fatal("default logger was not Discard")
+	}
+	defaultDialer := NewTailcatTCPDialer(nil, 0)
+	defer defaultDialer.Close()
+	if defaultDialer.maxPeers != 1 {
+		t.Fatal("non-positive bound must remain finite")
+	}
+}
+
+func TestTCPTransportDefensiveValidation(t *testing.T) {
+	valid := tcpTestTarget(t, 1)
+	legacy := tailcat.NewPrivateKey()
+	legacy.Public.ServerDiscoPublic = tailcat.DiscoPublic{}
+	legacy.Public.RegionID = 1
+	targets := []TransportTarget{
+		{}, {Node: valid.Node}, {Node: "tcSECRET-invalid", Port: 1},
+		{Node: " " + valid.Node, Port: 1}, {Node: valid.Node + "\n", Port: 1},
+		{Node: valid.Node + "," + valid.Node, Port: 1},
+		{Node: "TC" + valid.Node[2:], Port: 1},
+		{Node: strings.Repeat("a", 64*1024+1), Port: 1},
+		{Node: string(legacy.Public.Addr()), Port: 1},
+	}
+	var factories atomic.Int32
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		factories.Add(1)
+		return nil, errors.New("must not create")
+	})
+	for i, target := range targets {
+		conn, err := d.DialTCP(t.Context(), target)
+		if conn != nil || err == nil {
+			t.Fatalf("invalid target %d accepted", i)
+		}
+		tcpAssertSafe(t, err, target.Node, "SECRET")
+	}
+	if factories.Load() != 0 || len(d.peers) != 0 {
+		t.Fatal("invalid targets consumed pool capacity")
+	}
+	if _, err := d.DialTCP(nil, valid); err == nil {
+		t.Fatal("nil context accepted")
+	}
+}
+
+func TestTCPTransportPoolReuseAndBound(t *testing.T) {
+	var created atomic.Int32
+	var portsMu sync.Mutex
+	var ports []uint16
+	var sockets []*tcpTestConn
+	client := &tcpTestClient{dial: func(_ context.Context, port uint16) (net.Conn, error) {
+		portsMu.Lock()
+		defer portsMu.Unlock()
+		ports = append(ports, port)
+		socket := tcpNewTestConn()
+		sockets = append(sockets, socket)
+		return socket, nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { created.Add(1); return client, nil })
+	target := tcpTestTarget(t, 1)
+	first, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Port = 65535
+	second, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DialTCP(t.Context(), tcpTestTarget(t, 1))
+	if err == nil || created.Load() != 1 {
+		t.Fatal("peer pool bound or client reuse failed")
+	}
+	if client.closes.Load() != 0 || sockets[0].closes.Load() != 0 {
+		t.Fatal("pool limit evicted an active stream")
+	}
+	if len(ports) != 2 || ports[0] != 8080 || ports[1] != 65535 {
+		t.Fatal("TCP port was not passed unchanged")
+	}
+	if sockets[0].writes.Load() != 0 || sockets[1].writes.Load() != 0 {
+		t.Fatal("dial sent application bytes")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if sockets[0].closes.Load() != 1 {
+		t.Fatal("stream close not idempotent")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if client.closes.Load() != 1 || sockets[1].closes.Load() != 1 {
+		t.Fatal("shutdown did not close retained resources once")
+	}
+	_ = second.Close()
+	if _, err := d.DialTCP(t.Context(), target); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("closed dialer accepted a dial")
+	}
+}
+
+func TestTCPTransportConcurrentPoolHardBound(t *testing.T) {
+	const limit = 3
+	var created atomic.Int32
+	d := tcpTestDialer(t, limit, func(tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		return &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}, nil
+	})
+	results := make(chan error, 20)
+	start := make(chan struct{})
+	for i := 0; i < cap(results); i++ {
+		target := tcpTestTarget(t, 1)
+		go func() {
+			<-start
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+			defer cancel()
+			_, err := d.DialTCP(ctx, target)
+			results <- err
+		}()
+	}
+	close(start)
+	limits := 0
+	for i := 0; i < cap(results); i++ {
+		err := tcpAwait(t, results)
+		if err == nil {
+			t.Fatal("blocking client unexpectedly connected")
+		}
+		if err.Error() == "TCP transport peer limit reached" {
+			limits++
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if limits != 17 || len(d.peers) != limit || created.Load() != limit {
+		t.Fatal("concurrent admissions exceeded hard peer bound")
+	}
+}
+
+func TestTCPTransportConcurrentReuse(t *testing.T) {
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) { return tcpNewTestConn(), nil }}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { created.Add(1); return client, nil })
+	target := tcpTestTarget(t, 1)
+	results := make(chan tcpDialResult, 40)
+	for i := 0; i < cap(results); i++ {
+		go func() { conn, err := d.DialTCP(t.Context(), target); results <- tcpDialResult{conn, err} }()
+	}
+	for i := 0; i < cap(results); i++ {
+		r := tcpAwait(t, results)
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		_ = r.conn.Close()
+	}
+	if created.Load() != 1 || client.calls.Load() != 40 || client.maxActive.Load() != 1 {
+		t.Fatal("concurrent peer startup/dials were not serialized and reused")
+	}
+}
+
+func TestTCPTransportFailoverAndWarmFailurePreservesStreams(t *testing.T) {
+	target := tcpTestTarget(t, 2)
+	vault := &IdentityVault{}
+	candidates, err := vault.ParseCandidateAddrs(target.Node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var orderMu sync.Mutex
+	var order []int
+	var created atomic.Int32
+	var fallbackFail atomic.Bool
+	warm := tcpNewTestConn()
+	primary := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		orderMu.Lock()
+		order = append(order, 0)
+		orderMu.Unlock()
+		if !fallbackFail.Load() {
+			return nil, errors.New(target.Node + " nodekey:SECRET")
+		}
+		return tcpNewTestConn(), nil
+	}}
+	fallback := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		orderMu.Lock()
+		order = append(order, 1)
+		orderMu.Unlock()
+		if fallbackFail.Load() {
+			return nil, errors.New(target.Node + " nodekey:SECRET")
+		}
+		return warm, nil
+	}}
+	d := tcpTestDialer(t, 1, func(addr tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		if addr == candidates[0] {
+			return primary, nil
+		}
+		return fallback, nil
+	})
+	first, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackFail.Store(true)
+	second, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Load() != 2 || len(order) != 4 || order[0] != 0 || order[1] != 1 || order[2] != 1 || order[3] != 0 {
+		t.Fatal("ordered failover or warm client reuse failed")
+	}
+	if fallback.closes.Load() != 0 || warm.closes.Load() != 0 {
+		t.Fatal("failed warm port dial destroyed an active stream")
+	}
+	if warm.writes.Load() != 0 {
+		t.Fatal("port retries replayed application bytes")
+	}
+	if _, err := first.Write([]byte("one application write")); err != nil {
+		t.Fatal(err)
+	}
+	if warm.writes.Load() != 1 {
+		t.Fatal("stream write was replayed")
+	}
+	_ = first.Close()
+	_ = second.Close()
+}
+
+func TestTCPTransportDeadlineBudgetReservesFailover(t *testing.T) {
+	target := tcpTestTarget(t, 2)
+	candidates, _ := (&IdentityVault{}).ParseCandidateAddrs(target.Node)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	var deadlinesMu sync.Mutex
+	var deadlines []time.Time
+	d := tcpTestDialer(t, 1, func(addr tailcat.Addr) (tailcatTCPClient, error) {
+		return &tcpTestClient{dial: func(attempt context.Context, _ uint16) (net.Conn, error) {
+			dl, ok := attempt.Deadline()
+			if !ok || dl.After(deadline) {
+				return nil, errors.New("invalid attempt deadline")
+			}
+			deadlinesMu.Lock()
+			deadlines = append(deadlines, dl)
+			deadlinesMu.Unlock()
+			if addr == candidates[0] {
+				<-attempt.Done()
+				return nil, fmt.Errorf("tcSECRET: %w", attempt.Err())
+			}
+			return tcpNewTestConn(), nil
+		}}, nil
+	})
+	conn, err := d.DialTCP(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if len(deadlines) != 2 || !deadlines[0].Before(deadlines[1]) || ctx.Err() != nil {
+		t.Fatal("primary exhausted fallback's overall deadline budget")
+	}
+}
+
+func TestTCPTransportOverallDeadlineNeverExtended(t *testing.T) {
+	target := tcpTestTarget(t, 3)
+	var calls atomic.Int32
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		return &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, fmt.Errorf("%s: %w", target.Node, ctx.Err())
+		}}, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	conn, err := d.DialTCP(ctx, target)
+	if conn != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("overall deadline not preserved")
+	}
+	tcpAssertSafe(t, err, target.Node)
+	if time.Since(start) > time.Second {
+		t.Fatal("dial extended caller's short deadline")
+	}
+	_ = d.Close()
+	if calls.Load() == 0 || calls.Load() > 3 {
+		t.Fatal("unexpected candidate retry count")
+	}
+}
+
+func TestTCPTransportCancellationRetainsInFlightLease(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	late := tcpNewTestConn()
+	var count atomic.Int32
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		if count.Add(1) == 1 {
+			close(started)
+			<-release // deliberately simulates SDK init not yet observing cancellation
+			return late, nil
+		}
+		return tcpNewTestConn(), nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	// Release before the dialer's cleanup if an assertion fails.
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	target := tcpTestTarget(t, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan tcpDialResult, 1)
+	go func() { conn, err := d.DialTCP(ctx, target); result <- tcpDialResult{conn, err} }()
+	tcpAwait(t, started)
+	cancel()
+	r := tcpAwait(t, result)
+	if r.conn != nil || !errors.Is(r.err, context.Canceled) {
+		t.Fatal("cancellation did not unblock caller")
+	}
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer waitCancel()
+	if _, err := d.DialTCP(waitCtx, target); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("peer gate wait ignored deadline")
+	}
+	if client.calls.Load() != 1 || client.closes.Load() != 0 {
+		t.Fatal("canceled SDK dial lost its serialization/shutdown lease")
+	}
+	releaseOnce.Do(func() { close(release) })
+	tcpAwait(t, late.closed)
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if client.maxActive.Load() != 1 || late.writes.Load() != 0 {
+		t.Fatal("competing dial or late application write")
+	}
+}
+
+func TestTCPTransportCloseConcurrentWithDialAndStreams(t *testing.T) {
+	warm, late := tcpNewTestConn(), tcpNewTestConn()
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	client := &tcpTestClient{closeErr: errors.New("tcSECRET nodekey:SECRET"), dial: func(ctx context.Context, port uint16) (net.Conn, error) {
+		if port == 8080 {
+			return warm, nil
+		}
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return late, nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	target := tcpTestTarget(t, 1)
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Port++
+	result := make(chan tcpDialResult, 1)
+	go func() { conn, err := d.DialTCP(t.Context(), target); result <- tcpDialResult{conn, err} }()
+	tcpAwait(t, started)
+	waiter := make(chan tcpDialResult, 1)
+	go func() { conn, err := d.DialTCP(t.Context(), target); waiter <- tcpDialResult{conn, err} }()
+	closed := make(chan error, 2)
+	go func() { closed <- d.Close() }()
+	go func() { closed <- d.Close() }()
+	tcpAwait(t, canceled)
+	tcpAwait(t, warm.closed)
+	for _, ch := range []chan tcpDialResult{result, waiter} {
+		r := tcpAwait(t, ch)
+		if r.conn != nil || !errors.Is(r.err, net.ErrClosed) {
+			t.Fatal("Close did not unblock dial/waiter")
+		}
+	}
+	if client.closes.Load() != 0 {
+		t.Fatal("SDK client closed before in-flight dial finished")
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close completed before its SDK dial drained")
+	default:
+	}
+	releaseOnce.Do(func() { close(release) })
+	for i := 0; i < 2; i++ {
+		tcpAssertSafe(t, tcpAwait(t, closed), "tcSECRET", "nodekey:SECRET")
+	}
+	tcpAwait(t, late.closed)
+	if client.closeRace.Load() || client.closes.Load() != 1 || late.closes.Load() != 1 {
+		t.Fatal("shutdown raced SDK initialization or leaked late socket")
+	}
+	_ = conn.Close()
+	if warm.closes.Load() != 1 {
+		t.Fatal("active socket closed more than once")
+	}
+	if late.writes.Load() != 0 {
+		t.Fatal("shutdown dial replayed bytes")
+	}
+}
+
+func TestTCPTransportDifferentPeersDoNotBlockGlobally(t *testing.T) {
+	first, second := tcpTestTarget(t, 1), tcpTestTarget(t, 1)
+	started := make(chan struct{})
+	d := tcpTestDialer(t, 2, func(addr tailcat.Addr) (tailcatTCPClient, error) {
+		return &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+			if string(addr) == first.Node {
+				close(started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return tcpNewTestConn(), nil
+		}}, nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := d.DialTCP(ctx, first); result <- err }()
+	tcpAwait(t, started)
+	secondCtx, secondCancel := context.WithTimeout(t.Context(), time.Second)
+	defer secondCancel()
+	conn, err := d.DialTCP(secondCtx, second)
+	if err != nil {
+		t.Fatal("another peer's network dial held a global lock")
+	}
+	_ = conn.Close()
+	cancel()
+	if !errors.Is(tcpAwait(t, result), context.Canceled) {
+		t.Fatal("first dial did not cancel")
+	}
+}
+
+func TestTCPTransportSharedCandidateAcrossRawAddresses(t *testing.T) {
+	multi := tcpTestTarget(t, 2)
+	candidates, _ := (&IdentityVault{}).ParseCandidateAddrs(multi.Node)
+	single := TransportTarget{Node: string(candidates[0]), Port: multi.Port}
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	var count atomic.Int32
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		if count.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return tcpNewTestConn(), nil
+	}}
+	d := tcpTestDialer(t, 2, func(tailcat.Addr) (tailcatTCPClient, error) { created.Add(1); return client, nil })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	result := make(chan tcpDialResult, 1)
+	go func() { conn, err := d.DialTCP(t.Context(), multi); result <- tcpDialResult{conn, err} }()
+	tcpAwait(t, started)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.DialTCP(ctx, single); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("shared candidate gate did not honor cancellation")
+	}
+	if created.Load() != 1 || client.calls.Load() != 1 {
+		t.Fatal("duplicate clients competed for the same candidate")
+	}
+	releaseOnce.Do(func() { close(release) })
+	r := tcpAwait(t, result)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	_ = r.conn.Close()
+	conn, err := d.DialTCP(t.Context(), single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if created.Load() != 1 || client.maxActive.Load() != 1 {
+		t.Fatal("shared candidate was not reused")
+	}
+}
+
+func TestTCPTransportErrorsNeverExposeSDKCauses(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	secret := "nodekey:PRIVATE-SECRET"
+	for _, stage := range []string{"factory", "dial", "close"} {
+		t.Run(stage, func(t *testing.T) {
+			leak := fmt.Errorf("%s %s: %w", target.Node, secret, context.DeadlineExceeded)
+			client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+				if stage == "dial" {
+					return nil, leak
+				}
+				return tcpNewTestConn(), nil
+			}}
+			if stage == "close" {
+				client.closeErr = leak
+			}
+			d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+				if stage == "factory" {
+					return nil, leak
+				}
+				return client, nil
+			})
+			conn, err := d.DialTCP(t.Context(), target)
+			if stage == "close" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.Close()
+				err = d.Close()
+			}
+			tcpAssertSafe(t, err, target.Node, secret)
+			if stage == "dial" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("safe timeout classification lost")
+			}
+		})
+	}
+}
+
+func TestTCPTransportSocketErrorSanitizationAndHalfClose(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	socket := tcpNewTestConn()
+	socket.err = fmt.Errorf("%s nodekey:SECRET: %w", target.Node, net.ErrClosed)
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) { return socket, nil }}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := conn.Read(make([]byte, 1))
+	_, writeErr := conn.Write([]byte("application"))
+	wrapped := conn.(*tcpTransportConn)
+	for _, err := range []error{readErr, writeErr, conn.SetDeadline(time.Now()), conn.SetReadDeadline(time.Now()), conn.SetWriteDeadline(time.Now()), wrapped.CloseRead(), wrapped.CloseWrite(), conn.Close()} {
+		tcpAssertSafe(t, err, target.Node, "nodekey:SECRET")
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatal("safe closed-stream classification lost")
+		}
+	}
+	if socket.halfReads.Load() != 1 || socket.halfWrites.Load() != 1 {
+		t.Fatal("half-close was not delegated")
+	}
+	if len(d.streams) != 0 {
+		t.Fatal("closed socket remained tracked")
+	}
+	if got := tcpSafeError("read failed", fmt.Errorf("tcSECRET: %w", io.EOF)); got != io.EOF {
+		t.Fatal("EOF not preserved for io.Copy")
+	}
+	var netErr net.Error
+	if err := tcpSafeError("dial failed", fmt.Errorf("tcSECRET: %w", context.DeadlineExceeded)); !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatal("net.Error timeout classification lost")
+	}
+}
+
+func TestTCPTransportStreamCarriesOnlyCallerBytes(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) { return local, nil }}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	conn, err := d.DialTCP(t.Context(), tcpTestTarget(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	payload := "CONNECT tunnel bytes, not JSONL"
+	written := make(chan error, 1)
+	go func() { _, err := conn.Write([]byte(payload)); written <- err }()
+	_ = remote.SetReadDeadline(time.Now().Add(time.Second))
+	bytes := make([]byte, len(payload))
+	if _, err := io.ReadFull(remote, bytes); err != nil || string(bytes) != payload {
+		t.Fatal("transport changed or prefixed caller bytes")
+	}
+	if err := tcpAwait(t, written); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, err := remote.Write([]byte("reply")); written <- err }()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	bytes = make([]byte, 5)
+	if _, err := io.ReadFull(conn, bytes); err != nil || string(bytes) != "reply" {
+		t.Fatal("transport changed response bytes")
+	}
+	if err := tcpAwait(t, written); err != nil {
+		t.Fatal(err)
+	}
+}

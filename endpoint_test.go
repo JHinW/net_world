@@ -68,6 +68,21 @@ func connectAppLink(t *testing.T, registry *AppRegistry, state string) (net.Conn
 	if resp["type"] != "app_registered" {
 		t.Fatalf("expected app_registered, got %v", resp)
 	}
+	// The server acknowledges before committing registered state; wait for the
+	// commit so tests that immediately submit tasks do not race the acknowledgement.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		registry.mu.Lock()
+		ready := registry.app != nil && registry.app.registered && registry.state == state
+		registry.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("app registration was not committed")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	return conn, r
 }
 
@@ -506,6 +521,9 @@ func TestRegistryHeartbeatRefreshesReadDeadline(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("missing initial read deadline")
 	}
+	// Keep the refresh distinguishable from the initial deadline even when the
+	// Windows clock and in-memory pipe complete within one timer tick.
+	time.Sleep(2 * time.Millisecond)
 	sendAppFrame(t, client, map[string]any{"type": "app_health", "health": map[string]any{"heartbeat": true}})
 	select {
 	case second := <-conn.deadlines:
