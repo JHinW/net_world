@@ -80,8 +80,8 @@ func TestGatewayReviewRequestedAliasPreserved(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("explicitly requested alias was not routed: %d", resp.StatusCode)
 	}
-	if host := <-hostCh; host != "second:19110" {
-		t.Fatalf("explicitly requested alias was not preserved: %q", host)
+	if host := <-hostCh; host != "127.0.0.1:19110" {
+		t.Fatalf("upstream loopback Host policy was not applied: %q", host)
 	}
 	dialer.mu.Lock()
 	defer dialer.mu.Unlock()

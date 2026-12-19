@@ -125,38 +125,28 @@ func (g *TransportGateway) authorize(r *http.Request) bool {
 	return len(values) == 1 && subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+g.cfg.Token)) == 1
 }
 
-func (g *TransportGateway) target(authority string) (TransportTarget, string, int) {
+func (g *TransportGateway) target(authority string) (TransportTarget, int) {
 	if strings.ContainsAny(authority, "/@?#\\ \t\r\n") {
-		return TransportTarget{}, "", http.StatusBadRequest
+		return TransportTarget{}, http.StatusBadRequest
 	}
 	node, port, err := net.SplitHostPort(authority)
 	if err != nil || node == "" || port == "" {
-		return TransportTarget{}, "", http.StatusBadRequest
+		return TransportTarget{}, http.StatusBadRequest
 	}
 	for _, c := range port {
 		if c < '0' || c > '9' {
-			return TransportTarget{}, "", http.StatusBadRequest
+			return TransportTarget{}, http.StatusBadRequest
 		}
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
-		return TransportTarget{}, "", http.StatusBadRequest
+		return TransportTarget{}, http.StatusBadRequest
 	}
 	raw, ok := g.nodes[node]
 	if !ok || !g.ports[uint16(n)] {
-		return TransportTarget{}, "", http.StatusForbidden
+		return TransportTarget{}, http.StatusForbidden
 	}
-	outHost := node
-	if node == raw {
-		// A raw capability request gets a stable alias for the upstream virtual
-		// host when one is configured; an explicitly requested alias is preserved.
-		for alias, registeredRaw := range g.cfg.Peers {
-			if registeredRaw == raw && alias != raw && (outHost == raw || alias < outHost) {
-				outHost = alias
-			}
-		}
-	}
-	return TransportTarget{Node: raw, Port: uint16(n)}, outHost, 0
+	return TransportTarget{Node: raw, Port: uint16(n)}, 0
 }
 
 func (g *TransportGateway) reject(w http.ResponseWriter, r *http.Request, status int, message string) {
@@ -185,7 +175,6 @@ func (g *TransportGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var authority string
 	var target TransportTarget
-	var outHost string
 	var status int
 	if r.Method == http.MethodConnect {
 		authority = r.Host
@@ -193,14 +182,14 @@ func (g *TransportGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.reject(w, r, http.StatusBadRequest, "invalid CONNECT target")
 			return
 		}
-		target, _, status = g.target(authority)
+		target, status = g.target(authority)
 	} else {
 		if strings.Contains(r.RequestURI, "#") || r.URL.Scheme != "http" || r.URL.Host == "" || r.URL.User != nil || r.URL.Opaque != "" || r.URL.Fragment != "" {
 			g.reject(w, r, http.StatusBadRequest, "absolute HTTP URL required; use CONNECT for TLS")
 			return
 		}
 		authority = r.URL.Host
-		target, outHost, status = g.target(authority)
+		target, status = g.target(authority)
 	}
 	if status != 0 {
 		g.reject(w, r, status, "gateway target rejected")
@@ -233,7 +222,7 @@ func (g *TransportGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.connect(w, r.WithContext(ctx), target)
 		return
 	}
-	g.forwardHTTP(w, r.WithContext(ctx), target, outHost, state)
+	g.forwardHTTP(w, r.WithContext(ctx), target, state)
 }
 
 type gatewayResponseState struct {
@@ -344,16 +333,16 @@ func (b *gatewayInboundBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (g *TransportGateway) forwardHTTP(w http.ResponseWriter, r *http.Request, target TransportTarget, outHost string, state *gatewayResponseState) {
+func (g *TransportGateway) forwardHTTP(w http.ResponseWriter, r *http.Request, target TransportTarget, state *gatewayResponseState) {
 	ctx := context.WithValue(r.Context(), gatewayTargetKey{}, target)
 	ctx = context.WithValue(ctx, gatewayRequestKey{}, r.Context())
 	out := r.Clone(ctx)
 	out.RequestURI = ""
 	out.Header = r.Header.Clone()
 	stripGatewayHeaders(out.Header)
-	// Preserve an explicitly requested alias; raw capability targets are mapped
-	// to a stable alias without disclosing the capability as a virtual host.
-	out.Host = net.JoinHostPort(outHost, strconv.Itoa(int(target.Port)))
+	// Destination services enforce loopback Origin/Host policy; never use the
+	// private node alias or capability address as the upstream virtual host.
+	out.Host = net.JoinHostPort("127.0.0.1", strconv.Itoa(int(target.Port)))
 	out.Close = true
 	out.GetBody = nil
 	if r.Body != nil && r.Body != http.NoBody {

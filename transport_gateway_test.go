@@ -403,8 +403,8 @@ func TestTransportGatewayHTTPPostAndHeaderIsolation(t *testing.T) {
 	dialer := &gatewayTestDialer{dial: gatewayTestLoopbackDial(upstream.Addr().String())}
 	h := gatewayTestStart(t, cfg, dialer)
 
-	// Assert virtual-host preservation for an alias. Raw tc targets and their
-	// exact dial identity are exercised separately below.
+	// Alias routing still resolves the exact dial target, while the upstream
+	// Host matches the destination loopback origin policy.
 	h.client.Transport.(*http.Transport).DisableKeepAlives = false
 	for _, host := range []string{"api"} {
 		target := fmt.Sprintf("http://%s:%d/a%%2Fb?x=one%%2Btwo&x=three", host, gatewayTestPort)
@@ -432,7 +432,7 @@ func TestTransportGatewayHTTPPostAndHeaderIsolation(t *testing.T) {
 		}
 		got := gatewayTestAwait(t, seen, "upstream POST")
 		if got.err != nil || got.method != http.MethodPost || got.uri != "/a%2Fb?x=one%2Btwo&x=three" ||
-			got.host != fmt.Sprintf("%s:%d", host, gatewayTestPort) || got.body != payload {
+			got.host != fmt.Sprintf("127.0.0.1:%d", gatewayTestPort) || got.body != payload {
 			t.Errorf("upstream POST changed: %+v", got)
 		}
 		if got.header.Get("Authorization") != "Bearer destination-only" ||

@@ -23,7 +23,7 @@ Python / 其他客户端
 - 网关不是普通 DNS 代理：tc 地址区分大小写，不经 DNS，不转为小写；别名只查私有静态注册表。直接 tc 地址也必须存在于注册表。
 - 接收节点仍需允许目标端口（`TAILCAT_SERVE_PORTS`）；取消的是每个 peer 的本地端口映射，不是接收端暴露控制。
 - 原 stdin/stdout JSONL、独立 control socket、AppLink、任务快路径、SSH 与 `forward` / `connect` 保持原协议。HTTP 会话不复用 JSONL TCP 流。
-- HTTP 保留方法、正文、路径、查询、业务 Authorization 与 Last-Event-ID；传输流式响应并及时 flush SSE。上游 Host 使用已注册别名，不将 tc capability 当作业务虚拟主机名。
+- HTTP 保留方法、正文、路径、查询、业务 Authorization 与 Last-Event-ID；传输流式响应并及时 flush SSE。上游 Host 改写为目标端口上的 `127.0.0.1:<port>`，不将 tc capability 或私有别名当作业务虚拟主机名，以兼容节点本地应用的 Host/Origin 校验。
 - HTTP 前端只接受 `http` 绝对 URL；HTTPS、SSH、数据库及其他 TCP 协议通过 CONNECT 传输。WebSocket Upgrade 不在 HTTP 前端首版范围，可在 CONNECT 隧道内实现。
 - CONNECT 成功返回 200 后只转发双向字节，保留与请求头同时到达的缓冲字节，支持 TCP half-close。没有 HTTP 业务重试或旧协议回退。
 - UDP、QUIC、SOCKS5、可远程访问的网关、动态节点注册不在首版范围。
