@@ -13,6 +13,25 @@ Example (no real credentials or addresses):
 This is HTTP, not the web-chat JSONL protocol. A tc address is a capability;
 keep it private. The address must already be in the gateway peer registry.
 Python uses only its standard library; it does not implement tailcat itself.
+
+与常规直接 HTTP 请求的区别：
+  常规：Python -> 域名/IP 的 HTTP 服务（域名通常需要 DNS 解析）。
+    conn = http.client.HTTPConnection('example.com', 8080)
+    conn.request('GET', '/health')
+  本例：Python -> 本机 net_world 网关 -> tailcat 隧道 -> 远端 HTTP 服务。
+    conn = http.client.HTTPConnection('127.0.0.1', 19200)
+    conn.request('GET', 'http://<tc-address>:8080/health',
+                 headers={'Proxy-Authorization': 'Bearer <gateway-token>'})
+
+  1. TCP 连接目标是本机网关，不是 tc 地址；tc 是隧道能力地址，不是 DNS 域名。
+  2. 发给代理的请求目标是完整 URL（absolute-form），而非直接请求常用的 /path。
+  3. Proxy-Authorization 只认证本机网关，由网关移除后再转发；它不是远端
+     业务 API 的 Authorization。远端服务若有业务鉴权，仍需单独提供相应凭证。
+  4. 目标 tc 地址和端口需在网关允许列表中，远端节点也需显式暴露该端口。
+  5. GET/POST、路径、正文、状态码等仍是标准 HTTP，远端 HTTP API 无需因此改写。
+     本例仅支持 HTTP；HTTPS 需要另行实现 CONNECT 后的 TLS 握手和证书验证。
+
+“不重试、不跟随重定向、响应大小限制”是本示例的实现选择，不是 tc 协议要求。
 """
 from __future__ import annotations
 
@@ -60,10 +79,12 @@ def request_http(*, tc_address: str, port: int, path: str, gateway: str,
         raise ValueError('timeout and response limit must be positive')
     host, gateway_port = local_gateway(gateway)
     authority = f'{tc_address}:{port}'
+    # 与直连不同：这里只连接本机网关，不能把 tc_address 当作 DNS 主机连接。
     conn = http.client.HTTPConnection(host, gateway_port, timeout=timeout)
     try:
+        # 与 conn.request('GET', '/health') 不同：HTTP 代理需要完整目标 URL。
+        # Proxy-Authorization 只发给网关，网关会移除它，不替代远端业务鉴权。
         # Explicit absolute-form proxy request: never resolve tc through DNS.
-        # The gateway removes Proxy-Authorization before forwarding upstream.
         conn.request(method.upper(), f'http://{authority}{path}', body=data,
                      headers={'Host': authority, 'Proxy-Authorization': f'Bearer {token}',
                               'Content-Type': content_type, 'Connection': 'close'})
