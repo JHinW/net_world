@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>Mesh Chat · 个人工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./wasm_exec.js" defer></script>
+  <script src="./app.js" type="module"></script>
+</head>
+<body>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 0 1-8 8H5l-3 2v-10a9 9 0 0 1 18 0Z"/><path d="M7 10h9M7 14h6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m6 11 6-6 6 6M12 5v14"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="m9 3-.7 3-2.7 1-2.4-.8-2 3.6L3.5 12l-2.3 2.2 2 3.6 2.4-.8 2.7 1L9 21h6l.7-3 2.7-1 2.4.8 2-3.6-2.3-2.2 2.3-2.2-2-3.6-2.4.8-2.7-1L15 3Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 11-2l3 3M4 16l3 3a7 7 0 0 0 11-2"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-4-4L5 15Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></symbol>
+    <symbol id="i-node" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 10v4"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6M16 6l6 6-6 6M14 3l-4 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#message-input">跳到消息输入框</a>
+  <div class="workspace">
+    <button id="sidebar-backdrop" class="sidebar-backdrop" aria-label="关闭会话侧栏" hidden></button>
+    <aside id="sidebar" class="sidebar" aria-label="会话导航">
+      <div class="brand-row">
+        <a class="brand" href="#" aria-label="Mesh Chat 个人工作台">
+          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>Mesh Chat<span class="brand-caption">个人 Agent 工作台</span></span>
+        </a>
+        <button id="close-sidebar" class="icon-button mobile-only" aria-label="关闭会话侧栏"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <button id="new-session" class="new-session" disabled><svg class="icon"><use href="#i-plus"/></svg>新建会话<span class="key-hint" aria-hidden="true">新</span></button>
+      <div class="session-section-heading"><h2>会话</h2><button id="refresh-sessions" class="icon-button" aria-label="刷新会话列表" title="刷新会话列表" disabled><svg class="icon"><use href="#i-refresh"/></svg></button></div>
+      <div class="session-search"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><input id="session-search" type="search" placeholder="查找会话" aria-label="按标题查找会话" autocomplete="off"></div>
+      <div id="session-list" class="session-list" role="list" aria-label="远端会话列表"></div>
+      <div id="session-list-state" class="sidebar-state">连接节点后，在这里查看会话。</div>
+      <div class="sidebar-bottom">
+        <button id="open-settings" class="settings-button"><svg class="icon"><use href="#i-settings"/></svg><span>连接设置</span><svg class="icon small-icon"><use href="#i-chevron"/></svg></button>
+        <div class="sidebar-note"><span class="small-dot"></span>独立会话 · 历史保存在远端</div>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="topbar">
+        <button id="toggle-sidebar" class="icon-button mobile-only" aria-label="打开会话侧栏" aria-controls="sidebar" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button>
+        <div class="conversation-heading"><span class="eyebrow">工作空间</span><h1 id="conversation-title">新会话</h1></div>
+        <div class="topbar-right"><span id="model-label" class="model-label" hidden></span><button id="connection-status" class="connection-status" aria-label="未连接，打开连接设置"><span id="connection-dot" class="status-dot"></span><span id="connection-label">未连接</span><svg class="icon small-icon" aria-hidden="true"><use href="#i-chevron"/></svg></button></div>
+      </header>
+      <div id="boot-notice" class="boot-notice" role="status">正在加载前端。如果此提示持续出现，请检查本地 app.js、transport.js 和 WASM 资源。</div>
+      <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="notice-action" class="text-button" hidden></button><button id="dismiss-notice" class="icon-button" aria-label="关闭提示"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <div id="chat-scroll" class="chat-scroll" tabindex="0" aria-label="会话内容">
+        <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+          <div class="welcome-emblem" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></div>
+          <p class="welcome-eyebrow">让想法与行动连在一起</p>
+          <h2 id="welcome-title">今天，想一起完成什么？</h2>
+          <p id="welcome-description" class="welcome-description">连接你的 tc 节点，与原生 Agent 对话。<br>每个新会话都是一个独立的工作空间。</p>
+          <button id="welcome-connect" class="primary-button"><svg class="icon"><use href="#i-node"/></svg>连接节点</button>
+          <div class="suggestions" aria-label="消息示例">
+            <button class="suggestion" data-prompt="帮我梳理当前项目的结构，说明各模块的职责。"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span>理解一个项目<small>梳理结构与模块职责</small></span><svg class="icon small-icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+            <button class="suggestion" data-prompt="我想实现一个新功能。请先帮我分析需求，列出可执行的步骤。"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span>一起推进想法<small>从需求到可执行的步骤</small></span><svg class="icon small-icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+          </div>
+        </section>
+        <div id="history-loading" class="history-loading" role="status" hidden><span class="spinner"></span>正在读取远端会话…</div>
+        <div id="messages" class="messages" aria-label="消息记录"></div>
+      </div>
+      <div class="composer-region">
+        <button id="jump-latest" class="jump-latest" hidden>回到最新 <span aria-hidden="true">↓</span></button>
+        <div id="turn-status" class="turn-status" role="status" hidden></div>
+        <form id="composer" class="composer">
+          <label for="message-input" class="sr-only">发送给 Agent 的消息</label>
+          <textarea id="message-input" rows="2" placeholder="描述你的问题，或想要完成的事情…" maxlength="16000" aria-describedby="composer-help" disabled></textarea>
+          <div class="composer-toolbar"><span id="composer-context" class="composer-context"><svg class="icon small-icon" aria-hidden="true"><use href="#i-node"/></svg><span id="composer-context-text">请先连接节点</span></span><div class="composer-actions"><span id="keyboard-hint" class="keyboard-hint" aria-hidden="true">Enter 发送</span><button id="stop-turn" class="stop-button" type="button" hidden><svg class="icon"><use href="#i-stop"/></svg><span>停止生成</span></button><button id="send-message" class="send-button" type="submit" aria-label="发送消息" title="发送消息（Enter）" disabled><svg class="icon"><use href="#i-arrow"/></svg></button></div></div>
+        </form>
+        <p id="composer-help" class="composer-help">Shift + Enter 换行<span aria-hidden="true"> · </span>Web Token 仅存于当前页面内存</p>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="settings-dialog" class="dialog" aria-labelledby="settings-title">
+    <form id="settings-form" autocomplete="off">
+      <div class="dialog-heading"><div><p class="eyebrow">连接你的工作空间</p><h2 id="settings-title">节点连接设置</h2></div><button id="close-settings" class="icon-button" type="button" aria-label="关闭连接设置"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <p class="dialog-description">浏览器通过 tailcat WASM 连接 tc 节点，再调用 lark_bot 原生 Agent。</p>
+      <div class="field"><label for="node-address">tc 节点地址</label><input id="node-address" type="text" placeholder="例如：你的 tc 节点地址" required autocomplete="off" spellcheck="false" maxlength="8192"><p>填写 tailcat 可访问的远端节点地址。</p></div>
+      <div class="field"><label for="node-port">Agent 端口</label><input id="node-port" type="number" value="19110" min="1" max="65535" required inputmode="numeric"><p>默认 19110，需与远端 Web 服务端口一致。</p></div>
+      <div class="field"><div class="field-label-row"><label for="web-token">独立 Web Token</label><span class="memory-label">仅本页内存</span></div><div class="password-field"><input id="web-token" type="password" required autocomplete="off" placeholder="输入远端配置的 Web Token" spellcheck="false" aria-describedby="token-help"><button id="toggle-token" type="button" class="text-button" aria-label="显示 Web Token" aria-pressed="false">显示</button></div><p id="token-help">不是 Lark 凭据。不会写入浏览器存储；刷新后需要重新输入。</p></div>
+      <p id="settings-error" class="field-error" role="alert" hidden></p>
+      <div class="dialog-footer"><button id="disconnect" type="button" class="text-button danger" hidden>断开连接</button><button id="settings-cancel" type="button" class="secondary-button">取消</button><button id="connect-submit" type="submit" class="primary-button"><span id="connect-spinner" class="spinner" hidden></span><span id="connect-submit-label">连接节点</span></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="session-dialog" class="dialog small-dialog" aria-labelledby="session-dialog-title">
+    <form id="session-action-form">
+      <div class="dialog-heading"><h2 id="session-dialog-title">重命名会话</h2><button id="close-session-dialog" type="button" class="icon-button" aria-label="关闭会话操作"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <p id="session-action-description" class="dialog-description"></p>
+      <div id="session-title-field" class="field"><label for="session-title-input">会话名称</label><input id="session-title-input" type="text" maxlength="200" required autocomplete="off"></div>
+      <p id="session-action-error" class="field-error" role="alert" hidden></p>
+      <div class="dialog-footer"><button id="session-action-cancel" type="button" class="secondary-button">取消</button><button id="session-action-confirm" type="submit" class="primary-button">保存名称</button></div>
+    </form>
+  </dialog>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
