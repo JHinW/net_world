@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -371,18 +372,73 @@ func (m *OutboundMultiplexer) Emit(obj map[string]any) {
 
 // ServeStdio reads JSONL multiplexed commands from in until EOF and dispatches each in a goroutine.
 func (m *OutboundMultiplexer) ServeStdio(in io.Reader) {
-	reader := bufio.NewReaderSize(in, 64*1024)
+	m.serveReader(bufio.NewReaderSize(in, 64*1024), true)
+}
+
+// ServeControl serves independently supervised bridges: each local connection gets its
+// own multiplexer writing responses back over the same socket.
+func ServeControl(ln net.Listener, vault *IdentityVault, clientKey key.NodePrivate, logf logger.Logf) {
+	ServeControlWithApp(ln, vault, clientKey, nil, logf)
+}
+
+// ServeControlWithApp additionally recognizes an AppLink registration frame
+// ({"type":"app_register"}) on a control connection and hands it to the AppRegistry;
+// all other control connections keep the existing JSONL mux behavior.
+func ServeControlWithApp(ln net.Listener, vault *IdentityVault, clientKey key.NodePrivate, registry *AppRegistry, logf logger.Logf) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			if registry == nil {
+				m := NewOutboundMultiplexer(vault, clientKey, c, logf)
+				defer m.CloseAll()
+				defer c.Close()
+				m.serveReader(bufio.NewReaderSize(c, 64*1024), false)
+				return
+			}
+			br := bufio.NewReaderSize(c, 64*1024)
+			raw, err := ReadLine(br, MaxJSONLineBytes)
+			if err != nil {
+				if err == ErrLineTooLong && logf != nil {
+					logf("mesh: control frame oversize, dropping connection")
+				}
+				_ = c.Close()
+				return
+			}
+			line := strings.TrimSpace(string(raw))
+			if isAppRegisterLine([]byte(line)) {
+				registry.ServeAppLink(c, br, []byte(line))
+				_ = c.Close()
+				return
+			}
+			m := NewOutboundMultiplexer(vault, clientKey, c, logf)
+			defer m.CloseAll()
+			defer c.Close()
+			reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader([]byte(line+"\n")), br), 64*1024)
+			m.serveReader(reader, false)
+		}(conn)
+	}
+}
+
+func (m *OutboundMultiplexer) serveReader(reader *bufio.Reader, trusted bool) {
 	var wg sync.WaitGroup
 	for {
 		raw, err := ReadLine(reader, MaxJSONLineBytes)
 		if err != nil {
 			if err == ErrLineTooLong {
-				// stdin 来自可信宿主：丢弃巨行剩余部分后重同步，不杀进程
-				m.Logf("mesh: stdin frame oversize, discarding remainder")
-				if derr := DiscardLine(reader, MaxJSONLineBytes); derr != nil {
-					break
+				if trusted {
+					// stdin 来自可信宿主：丢弃巨行剩余部分后重同步，不杀进程
+					m.Logf("mesh: stdin frame oversize, discarding remainder")
+					if derr := DiscardLine(reader, MaxJSONLineBytes); derr != nil {
+						break
+					}
+					continue
 				}
-				continue
+				// 控制 socket 对端不可信于帧边界：超限即断连
+				m.Logf("mesh: control frame oversize, dropping connection")
+				break
 			}
 			break
 		}
@@ -403,7 +459,7 @@ func (m *OutboundMultiplexer) ServeStdio(in io.Reader) {
 	}
 	wg.Wait()
 	bad, over := FramingStats()
-	m.Logf("mesh: stdin closed (bad_lines=%d oversize_lines=%d)", bad, over)
+	m.Logf("mesh: channel closed (bad_lines=%d oversize_lines=%d)", bad, over)
 }
 
 func (m *OutboundMultiplexer) handleCommand(msg map[string]any) {
@@ -429,6 +485,18 @@ func (m *OutboundMultiplexer) handleCommand(msg map[string]any) {
 			out["mux_id"] = muxID
 		}
 		m.Emit(out)
+	}
+
+	if op == "hello" {
+		bad, over := FramingStats()
+		emitWithMux(map[string]any{
+			"type":             "hello",
+			"version":          buildVersion,
+			"protocol_version": ProtocolVersion,
+			"bad_lines":        bad,
+			"oversize_lines":   over,
+		})
+		return
 	}
 
 	if tcAddr == "" {

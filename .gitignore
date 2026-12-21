@@ -22,3 +22,7 @@
 .env.*
 !.env.example
 
+# Rebuildable browser assets
+/web/dist/
+__pycache__/
+
