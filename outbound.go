@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -377,16 +378,46 @@ func (m *OutboundMultiplexer) ServeStdio(in io.Reader) {
 // ServeControl serves independently supervised bridges: each local connection gets its
 // own multiplexer writing responses back over the same socket.
 func ServeControl(ln net.Listener, vault *IdentityVault, clientKey key.NodePrivate, logf logger.Logf) {
+	ServeControlWithApp(ln, vault, clientKey, nil, logf)
+}
+
+// ServeControlWithApp additionally recognizes an AppLink registration frame
+// ({"type":"app_register"}) on a control connection and hands it to the AppRegistry;
+// all other control connections keep the existing JSONL mux behavior.
+func ServeControlWithApp(ln net.Listener, vault *IdentityVault, clientKey key.NodePrivate, registry *AppRegistry, logf logger.Logf) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		go func(c net.Conn) {
+			if registry == nil {
+				m := NewOutboundMultiplexer(vault, clientKey, c, logf)
+				defer m.CloseAll()
+				defer c.Close()
+				m.serveReader(bufio.NewReaderSize(c, 64*1024), false)
+				return
+			}
+			br := bufio.NewReaderSize(c, 64*1024)
+			raw, err := ReadLine(br, MaxJSONLineBytes)
+			if err != nil {
+				if err == ErrLineTooLong && logf != nil {
+					logf("mesh: control frame oversize, dropping connection")
+				}
+				_ = c.Close()
+				return
+			}
+			line := strings.TrimSpace(string(raw))
+			if isAppRegisterLine([]byte(line)) {
+				registry.ServeAppLink(c, br, []byte(line))
+				_ = c.Close()
+				return
+			}
 			m := NewOutboundMultiplexer(vault, clientKey, c, logf)
 			defer m.CloseAll()
 			defer c.Close()
-			m.serveReader(bufio.NewReaderSize(c, 64*1024), false)
+			reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader([]byte(line+"\n")), br), 64*1024)
+			m.serveReader(reader, false)
 		}(conn)
 	}
 }
