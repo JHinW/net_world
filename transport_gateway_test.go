@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	gatewayTestToken = "gateway-test-token-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	gatewayTestPort  = uint16(18080)
-	gatewayTestWait  = 10 * time.Second
+	gatewayTestProxyAuthorization = "Bearer legacy-proxy-secret"
+	gatewayTestPort               = uint16(18080)
+	gatewayTestWait               = 10 * time.Second
 )
 
 // Every successful test dial goes to an explicitly supplied loopback listener.
@@ -70,7 +70,6 @@ func gatewayTestConfig() (GatewayConfig, string) {
 	return GatewayConfig{
 		Peers: map[string]string{"api": node},
 		Ports: []uint16{gatewayTestPort},
-		Token: gatewayTestToken,
 	}, node
 }
 
@@ -162,7 +161,6 @@ func gatewayTestRequest(t *testing.T, method, target string, body io.Reader) *ht
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Proxy-Authorization", "Bearer "+gatewayTestToken)
 	return req
 }
 
@@ -217,8 +215,8 @@ func gatewayTestRaw(t *testing.T, h *gatewayTestHarness, wire []byte) (net.Conn,
 }
 
 func gatewayTestWire(method, target, extra string) []byte {
-	return []byte(fmt.Sprintf("%s %s HTTP/1.1\r\nHost: api:%d\r\nProxy-Authorization: Bearer %s\r\n%s\r\n",
-		method, target, gatewayTestPort, gatewayTestToken, extra))
+	return []byte(fmt.Sprintf("%s %s HTTP/1.1\r\nHost: api:%d\r\n%s\r\n",
+		method, target, gatewayTestPort, extra))
 }
 
 func gatewayTestTCPServer(t *testing.T, handle func(*net.TCPConn)) string {
@@ -291,8 +289,6 @@ func TestTransportGatewayConfigValidation(t *testing.T) {
 		{"empty ports", func(c *GatewayConfig) { c.Ports = []uint16{} }},
 		{"zero port", func(c *GatewayConfig) { c.Ports = []uint16{0} }},
 		{"mixed zero port", func(c *GatewayConfig) { c.Ports = []uint16{gatewayTestPort, 0} }},
-		{"missing token", func(c *GatewayConfig) { c.Token = "" }},
-		{"31 character token", func(c *GatewayConfig) { c.Token = strings.Repeat("s", 31) }},
 		{"negative capacity", func(c *GatewayConfig) { c.MaxConnections = -1 }},
 		{"negative dial timeout", func(c *GatewayConfig) { c.DialTimeout = -time.Second }},
 		{"negative header timeout", func(c *GatewayConfig) { c.ResponseHeaderTimeout = -time.Second }},
@@ -311,7 +307,7 @@ func TestTransportGatewayConfigValidation(t *testing.T) {
 			if err == nil {
 				t.Fatal("invalid configuration accepted")
 			}
-			for _, secret := range []string{cfg.Token, cfg.Peers["api"], cfg.Peers["bad"], "PRIVATE_PEER_MARKER"} {
+			for _, secret := range []string{cfg.Peers["api"], cfg.Peers["bad"], "PRIVATE_PEER_MARKER"} {
 				if secret != "" && strings.Contains(err.Error(), secret) {
 					t.Errorf("configuration error disclosed private configuration: %q", err)
 				}
@@ -331,13 +327,12 @@ func TestTransportGatewayConfigValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("nil dialer accepted")
 		}
-		if strings.Contains(err.Error(), cfg.Token) || strings.Contains(err.Error(), node) {
+		if strings.Contains(err.Error(), node) {
 			t.Error("nil-dialer error disclosed private configuration")
 		}
 	})
-	t.Run("minimum token and zero defaults", func(t *testing.T) {
+	t.Run("no authentication configuration and zero defaults", func(t *testing.T) {
 		cfg, _ := gatewayTestConfig()
-		cfg.Token = strings.Repeat("s", 32)
 		gateway, err := NewTransportGateway(cfg, &gatewayTestDialer{})
 		if err != nil {
 			t.Fatalf("valid config with zero-valued defaults: %v", err)
@@ -411,6 +406,7 @@ func TestTransportGatewayHTTPPostAndHeaderIsolation(t *testing.T) {
 		payload := "{\"message\":\"body preserved\"}\x00\xff"
 		req := gatewayTestRequest(t, http.MethodPost, target, strings.NewReader(payload))
 		req.Header.Set("Authorization", "Bearer destination-only")
+		req.Header.Set("Proxy-Authorization", gatewayTestProxyAuthorization)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("Connection", "keep-alive, X-Hop-Request, X-Another-Hop")
 		req.Header.Set("X-Hop-Request", "strip-request")
@@ -450,7 +446,7 @@ func TestTransportGatewayHTTPPostAndHeaderIsolation(t *testing.T) {
 					lower == "x-hop-request" || lower == "x-hop-response" || lower == "x-another-hop" {
 					t.Errorf("unsanitized header %s: %v", name, values)
 				}
-				if strings.Contains(strings.Join(values, ","), gatewayTestToken) {
+				if strings.Contains(strings.Join(values, ","), gatewayTestProxyAuthorization) {
 					t.Errorf("local credential escaped into %s", name)
 				}
 			}
@@ -749,44 +745,66 @@ func TestTransportGatewayCONNECTUpstreamHalfCloseKeepsClientWriteOpen(t *testing
 	gatewayTestAssertCalls(t, dialer, node, 1)
 }
 
-func TestTransportGatewayBadAuthenticationNeverDials(t *testing.T) {
-	cfg, _ := gatewayTestConfig()
-	dialer := &gatewayTestDialer{}
-	h := gatewayTestStart(t, cfg, dialer)
+func TestTransportGatewayWithoutProxyAuthentication(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodConnect} {
 		for _, test := range []struct {
 			name, headers string
 		}{
 			{"missing", ""},
+			{"legacy bearer", "Proxy-Authorization: " + gatewayTestProxyAuthorization + "\r\n"},
 			{"wrong token", "Proxy-Authorization: Bearer wrong-secret\r\n"},
-			{"Basic", "Proxy-Authorization: Basic " + gatewayTestToken + "\r\n"},
+			{"Basic", "Proxy-Authorization: Basic legacy-secret\r\n"},
 			{"empty bearer", "Proxy-Authorization: Bearer\r\n"},
-			{"bare token", "Proxy-Authorization: " + gatewayTestToken + "\r\n"},
-			{"extra token", "Proxy-Authorization: Bearer " + gatewayTestToken + " extra\r\n"},
-			{"destination Authorization is not proxy auth", "Authorization: Bearer " + gatewayTestToken + "\r\n"},
-			{"duplicate proxy auth", "Proxy-Authorization: Bearer " + gatewayTestToken + "\r\nProxy-Authorization: Bearer wrong-secret\r\n"},
+			{"bare token", "Proxy-Authorization: legacy-secret\r\n"},
+			{"extra token", "Proxy-Authorization: Bearer legacy-secret extra\r\n"},
+			{"duplicate proxy auth", "Proxy-Authorization: " + gatewayTestProxyAuthorization + "\r\nProxy-Authorization: Bearer wrong-secret\r\n"},
 		} {
 			t.Run(method+"/"+test.name, func(t *testing.T) {
+				cfg, node := gatewayTestConfig()
+				seen := make(chan http.Header, 1)
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					seen <- r.Header.Clone()
+					_, _ = io.WriteString(w, "forwarded")
+				}))
+				t.Cleanup(upstream.Close)
+				dialer := &gatewayTestDialer{dial: gatewayTestLoopbackDial(upstream.Listener.Addr().String())}
+				h := gatewayTestStart(t, cfg, dialer)
 				target := fmt.Sprintf("api:%d", gatewayTestPort)
+				headers := "Connection: close\r\nAuthorization: Bearer destination-only\r\n" + test.headers
 				if method == http.MethodGet {
 					target = "http://" + target + "/private"
 				}
-				wire := []byte(fmt.Sprintf("%s %s HTTP/1.1\r\nHost: api:%d\r\nConnection: close\r\n%s\r\n",
-					method, target, gatewayTestPort, test.headers))
-				_, _, resp := gatewayTestRaw(t, h, wire)
+				wire := gatewayTestWire(method, target, headers)
+				if method == http.MethodConnect {
+					// Only tunnel payload, never CONNECT proxy headers, reaches the peer.
+					wire = append(wire, []byte("GET /private HTTP/1.1\r\nHost: destination\r\nConnection: close\r\nAuthorization: Bearer destination-only\r\n\r\n")...)
+				}
+				_, reader, resp := gatewayTestRaw(t, h, wire)
+				if resp.StatusCode != http.StatusOK || resp.Header.Get("Proxy-Authenticate") != "" {
+					t.Fatalf("request without proxy authentication = %d %v", resp.StatusCode, resp.Header)
+				}
+				if method == http.MethodConnect {
+					var err error
+					resp, err = http.ReadResponse(reader, nil)
+					if err != nil {
+						t.Fatalf("read tunneled HTTP response: %v", err)
+					}
+				}
 				defer resp.Body.Close()
 				body, err := io.ReadAll(resp.Body)
-				if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
-					t.Fatalf("bad auth response = %d %q, %v", resp.StatusCode, body, err)
+				if err != nil || resp.StatusCode != http.StatusOK || string(body) != "forwarded" {
+					t.Fatalf("forwarded response = %d %q, %v", resp.StatusCode, body, err)
 				}
-				if strings.Contains(string(body), gatewayTestToken) || strings.Contains(string(body), "wrong-secret") {
-					t.Error("authentication response echoed credentials")
+				got := gatewayTestAwait(t, seen, "upstream business authorization")
+				if got.Get("Authorization") != "Bearer destination-only" {
+					t.Errorf("business Authorization changed: %v", got)
 				}
+				if _, present := got["Proxy-Authorization"]; present {
+					t.Errorf("legacy Proxy-Authorization reached upstream: %v", got)
+				}
+				gatewayTestAssertCalls(t, dialer, node, 1)
 			})
 		}
-	}
-	if calls := dialer.calls(); len(calls) != 0 {
-		t.Fatalf("bad authentication dialed peers: %v", calls)
 	}
 }
 
@@ -973,7 +991,7 @@ func TestTransportGatewayDialErrorsAreSanitized(t *testing.T) {
 					t.Fatalf("dial failure response = %d %q, %v; want %d", resp.StatusCode, body, err, test.code)
 				}
 				wire := fmt.Sprint(resp.Header) + string(body)
-				for _, secret := range []string{"PRIVATE_DIAL", "127.0.0.1:43210", gatewayTestToken, node} {
+				for _, secret := range []string{"PRIVATE_DIAL", "127.0.0.1:43210", gatewayTestProxyAuthorization, node} {
 					if strings.Contains(wire, secret) {
 						t.Errorf("dial error disclosed private detail %q", secret)
 					}
@@ -1034,7 +1052,7 @@ func TestTransportGatewayConfiguredDialAndHeaderTimeouts(t *testing.T) {
 			if resp.StatusCode != want {
 				t.Fatalf("header failure = %d %q, want %d", resp.StatusCode, body, want)
 			}
-			for _, secret := range []string{"PRIVATE_HEADER_MARKER", address, node, gatewayTestToken} {
+			for _, secret := range []string{"PRIVATE_HEADER_MARKER", address, node, gatewayTestProxyAuthorization} {
 				if strings.Contains(fmt.Sprint(resp.Header)+string(body), secret) {
 					t.Errorf("header error disclosed private detail %q", secret)
 				}

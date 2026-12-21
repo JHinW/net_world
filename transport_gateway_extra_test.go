@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -54,7 +53,6 @@ func TestGatewayReviewRequestedAliasPreserved(t *testing.T) {
 	gw, err := NewTransportGateway(GatewayConfig{
 		Peers: map[string]string{"first": raw, "second": raw},
 		Ports: []uint16{19110},
-		Token: strings.Repeat("z", 32),
 	}, dialer)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +66,7 @@ func TestGatewayReviewRequestedAliasPreserved(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	_, err = fmt.Fprintf(conn, "GET http://second:19110/check HTTP/1.1\r\nHost: second:19110\r\nProxy-Authorization: Bearer %s\r\nConnection: close\r\n\r\n", strings.Repeat("z", 32))
+	_, err = io.WriteString(conn, "GET http://second:19110/check HTTP/1.1\r\nHost: second:19110\r\nConnection: close\r\n\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +99,6 @@ func TestGatewayReviewIncompleteUploadReleasesAdmission(t *testing.T) {
 	gw, err := NewTransportGateway(GatewayConfig{
 		Peers:          map[string]string{"node": raw},
 		Ports:          []uint16{19110},
-		Token:          strings.Repeat("q", 32),
 		MaxConnections: 1,
 		IdleTimeout:    120 * time.Millisecond,
 	}, dialer)
@@ -118,7 +115,7 @@ func TestGatewayReviewIncompleteUploadReleasesAdmission(t *testing.T) {
 	}
 	defer slow.Close()
 	_ = slow.SetDeadline(time.Now().Add(5 * time.Second))
-	_, err = fmt.Fprintf(slow, "POST http://node:19110/upload HTTP/1.1\r\nHost: node:19110\r\nProxy-Authorization: Bearer %s\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial", strings.Repeat("q", 32))
+	_, err = io.WriteString(slow, "POST http://node:19110/upload HTTP/1.1\r\nHost: node:19110\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +132,6 @@ func TestGatewayReviewIncompleteUploadReleasesAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next.Header.Set("Proxy-Authorization", "Bearer "+strings.Repeat("q", 32))
 	client := &http.Client{
 		Timeout: 2 * time.Second,
 		Transport: &http.Transport{

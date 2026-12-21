@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"errors"
 	"io"
 	"net"
@@ -22,7 +21,6 @@ import (
 type GatewayConfig struct {
 	Peers                 map[string]string
 	Ports                 []uint16
-	Token                 string
 	MaxConnections        int
 	DialTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
@@ -33,7 +31,9 @@ type gatewayTargetKey struct{}
 type gatewayRequestKey struct{}
 
 // TransportGateway exposes HTTP absolute-form requests and CONNECT on a single
-// loopback listener. The caller owns the TCPDialer and closes it after Close.
+// loopback listener, without local proxy authentication. Any local process can
+// use allowed targets; remote services own business authentication. The caller
+// owns the TCPDialer and closes it after Close.
 type TransportGateway struct {
 	cfg       GatewayConfig
 	nodes     map[string]string
@@ -51,8 +51,8 @@ type TransportGateway struct {
 }
 
 func NewTransportGateway(cfg GatewayConfig, dialer TCPDialer) (*TransportGateway, error) {
-	if dialer == nil || len(cfg.Token) < 32 || len(cfg.Peers) == 0 || len(cfg.Ports) == 0 {
-		return nil, errors.New("gateway requires a dialer, a separate token, peers and ports")
+	if dialer == nil || len(cfg.Peers) == 0 || len(cfg.Ports) == 0 {
+		return nil, errors.New("gateway requires a dialer, peers and ports")
 	}
 	if cfg.MaxConnections == 0 {
 		cfg.MaxConnections = 64
@@ -120,11 +120,6 @@ func NewTransportGateway(cfg GatewayConfig, dialer TCPDialer) (*TransportGateway
 	return g, nil
 }
 
-func (g *TransportGateway) authorize(r *http.Request) bool {
-	values := r.Header.Values("Proxy-Authorization")
-	return len(values) == 1 && subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+g.cfg.Token)) == 1
-}
-
 func (g *TransportGateway) target(authority string) (TransportTarget, int) {
 	if strings.ContainsAny(authority, "/@?#\\ \t\r\n") {
 		return TransportTarget{}, http.StatusBadRequest
@@ -163,11 +158,6 @@ func (g *TransportGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Bound unread/incomplete uploads even if an error response is returned
 		// before forwardHTTP has a chance to install its streaming reader.
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.cfg.IdleTimeout))
-	}
-	if !g.authorize(r) {
-		w.Header().Set("Proxy-Authenticate", "Bearer")
-		g.reject(w, r, http.StatusProxyAuthRequired, "gateway authentication required")
-		return
 	}
 	if r.Header.Get("Upgrade") != "" {
 		g.reject(w, r, http.StatusBadRequest, "use CONNECT for upgraded protocols")

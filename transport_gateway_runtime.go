@@ -35,7 +35,7 @@ func (a *BridgeApp) startTransportGateway() (*gatewayRuntime, error) {
 		return nil, err
 	}
 	dialer := NewTailcatTCPDialer(a.Vault, 32)
-	gateway, err := NewTransportGateway(GatewayConfig{Peers: peers, Ports: ports, Token: a.GatewayToken}, dialer)
+	gateway, err := NewTransportGateway(GatewayConfig{Peers: peers, Ports: ports}, dialer)
 	if err != nil {
 		_ = dialer.Close()
 		return nil, err

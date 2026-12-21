@@ -36,7 +36,6 @@ type BridgeApp struct {
 	GatewayListen         string
 	GatewayPeers          string
 	GatewayPorts          string
-	GatewayToken          string
 	LogFile               string
 	LogMaxBytes           int64
 	LogBackups            int
@@ -258,7 +257,7 @@ Flags:
   --gateway-listen=<loopback:port>   Optional HTTP/CONNECT gateway (or TAILCAT_GATEWAY_LISTEN); disabled by default
   --gateway-peers=<alias=tc,...>     Exact gateway peer registry (or TAILCAT_GATEWAY_PEERS)
   --gateway-ports=<port,...>         Required outbound port allowlist (or TAILCAT_GATEWAY_PORTS)
-                                     Token via TAILCAT_GATEWAY_TOKEN only; never pass credentials as flags
+                                     No local proxy authentication; remote services own business authentication
   --log-file=<path>                  Append bridge logs to this file with rotation (or TAILCAT_LOG_FILE); no shell redirection needed
   --log-max-bytes=<n>                Rotate --log-file past this size (default 5242880)
   --log-backups=<n>                  Keep this many rotated files (default 3)
@@ -445,7 +444,6 @@ func main() {
 		GatewayListen:         cmp.Or(gatewayListenFlag, os.Getenv("TAILCAT_GATEWAY_LISTEN")),
 		GatewayPeers:          cmp.Or(gatewayPeersFlag, os.Getenv("TAILCAT_GATEWAY_PEERS")),
 		GatewayPorts:          cmp.Or(gatewayPortsFlag, os.Getenv("TAILCAT_GATEWAY_PORTS")),
-		GatewayToken:          os.Getenv("TAILCAT_GATEWAY_TOKEN"),
 		LogFile:               cmp.Or(logFileFlag, os.Getenv("TAILCAT_LOG_FILE")),
 		LogMaxBytes:           parseInt64Arg(logMaxBytesFlag, 5*1024*1024),
 		LogBackups:            int(parseInt64Arg(logBackupsFlag, 3)),

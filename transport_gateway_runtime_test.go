@@ -96,7 +96,7 @@ func TestGatewayRuntimeListenerConflictIsSanitized(t *testing.T) {
 	}
 	defer ln.Close()
 	raw := string(tailcat.NewPrivateKey().Public.Addr())
-	app := &BridgeApp{Vault: NewIdentityVault(""), GatewayListen: ln.Addr().String(), GatewayPeers: "peer=" + raw, GatewayPorts: "19110", GatewayToken: strings.Repeat("g", 32)}
+	app := &BridgeApp{Vault: NewIdentityVault(""), GatewayListen: ln.Addr().String(), GatewayPeers: "peer=" + raw, GatewayPorts: "19110"}
 	runtime, err := app.startTransportGateway()
 	if err == nil || runtime != nil || strings.Contains(err.Error(), raw) {
 		t.Fatal("listener conflict must fail without capability disclosure")
@@ -110,7 +110,7 @@ func TestGatewayRuntimeStartStopDoesNotTouchMesh(t *testing.T) {
 	}
 	addr := probe.Addr().String()
 	probe.Close()
-	app := &BridgeApp{Vault: NewIdentityVault(""), GatewayListen: addr, GatewayPeers: "peer=" + string(tailcat.NewPrivateKey().Public.Addr()), GatewayPorts: "19110", GatewayToken: strings.Repeat("g", 32)}
+	app := &BridgeApp{Vault: NewIdentityVault(""), GatewayListen: addr, GatewayPeers: "peer=" + string(tailcat.NewPrivateKey().Public.Addr()), GatewayPorts: "19110"}
 	runtime, err := app.startTransportGateway()
 	if err != nil {
 		t.Fatal(err)
@@ -124,8 +124,11 @@ func TestGatewayRuntimeStartStopDoesNotTouchMesh(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusProxyAuthRequired {
-		t.Fatal("gateway must authenticate before dispatch")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("origin-form request must reach target validation without proxy authentication: %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Proxy-Authenticate") != "" {
+		t.Fatal("gateway must not issue a proxy authentication challenge")
 	}
 	runtime.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

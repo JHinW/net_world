@@ -31,7 +31,7 @@ Python / 其他客户端
 ## 本地实现与验收
 
 1. **TCP 核心**：`transport_tcp.go` 与测试。独立、复用、数量有界的 Tailcat 客户端池；候选 DERP 按顺序尝试；遵守整体 context deadline；并发拨号/退出/活动连接清理不关闭仍在使用的会话。
-2. **HTTP / CONNECT**：`transport_gateway.go` 与测试。必需独立代理凭据、节点与端口白名单；流式 HTTP/SSE；双向 CONNECT；禁止 DNS/环境代理/自动重定向；剥离 hop-by-hop、Proxy-*、Forwarded/X-Forwarded-*；有限并发、拨号/响应头/空闲超时、排空关闭。
+2. **HTTP / CONNECT**：`transport_gateway.go` 与测试。无本机代理认证，保留节点与端口白名单；流式 HTTP/SSE；双向 CONNECT；禁止 DNS/环境代理/自动重定向；剥离 hop-by-hop、Proxy-*、Forwarded/X-Forwarded-*；有限并发、拨号/响应头/空闲超时、排空关闭。
 3. **运行时**：`transport_gateway_runtime.go`、运行时测试与 `main.go`。默认关闭；开启时仅绑定 literal loopback IP。配置错误或端口冲突明确失败；网关运行中故障让 bridge 返回错误，而不是静默丢失入口。关闭普通 HTTP 与 hijacked CONNECT 后关闭独立 TCP 客户端池。
 4. **验收结果（本地源码阶段）**：基于 v0.0.4 的未修改基线测试通过；新增测试及全量 `go test -count=5 ./...` 通过；`go vet ./...` 通过；`CGO_ENABLED=0` 交叉编译 Windows/amd64 与 macOS/arm64 通过；`gofmt` 与 `git diff --check` 通过。Windows 本机无可用 C 编译器且 `CGO_ENABLED=0`，`go test -race` 无法执行，未声称 race 通过。测试中的 HTTP/TCP 使用真实本机 socket 与可注入 fake dialer，不是生产 Tailcat 跨机验证。为稳定 Windows 重复测试，仅调整现有测试同步（`endpoint_test.go`），不改变 Mesh 协议行为。
 
@@ -42,7 +42,7 @@ Python / 其他客户端
 | `TAILCAT_GATEWAY_LISTEN` / `--gateway-listen` | 留空关闭；开启例 `127.0.0.1:19103`。禁止 `0.0.0.0` 或普通主机名监听。 |
 | `TAILCAT_GATEWAY_PEERS` / `--gateway-peers` | `mac=<实际tc地址>,win=<实际tc地址>`；地址仅存于受保护配置，不输出、不进代码示例。 |
 | `TAILCAT_GATEWAY_PORTS` / `--gateway-ports` | 必填具体端口列表，例 `19110,22`；不支持 `all` 或隐含全开放。 |
-| `TAILCAT_GATEWAY_TOKEN` | 必填至少32字符独立随机 token，仅通过私有环境/配置加载；客户端用 `Proxy-Authorization: Bearer ...`，绝不能复用或转发节点/浏览器/Mesh token。 |
+本机网关认证已移除，不再读取 `TAILCAT_GATEWAY_TOKEN` 或要求 `Proxy-Authorization`。其他本机进程可访问允许列表中的目标；loopback 不是用户隔离。远端业务认证仍由目标服务验证，Mesh 与网页聊天的认证机制不变。
 
 首版客户端池使用每个独立 Tailcat 客户端的临时身份，避免与已运行 daemon 的持久 client key 争抢 DERP/WireGuard 身份。若接收端启用了节点公钥 allowlist，必须另行设计并验证专用身份供应与注册，再部署；不能为了可用性擅自放开接收端 allowlist。当前首版不承诺该场景可直接上线。
 
@@ -58,12 +58,11 @@ Python / 其他客户端
 import http.client
 import json
 
-# gateway_token、node_token、tc_address 均来自独立可信配置。
+# node_token、tc_address 来自独立可信配置；本机代理不需要 token。
 conn = http.client.HTTPConnection("127.0.0.1", 19103, timeout=20)
 conn.request("POST", f"http://{tc_address}:19110/node/v1/tasks",
              body=json.dumps(payload).encode("utf-8"),
-             headers={"Proxy-Authorization": f"Bearer {gateway_token}",
-                      "Authorization": f"Bearer {node_token}",
+             headers={"Authorization": f"Bearer {node_token}",
                       "Content-Type": "application/json"})
 response = conn.getresponse()
 # 小型普通响应可读取正文；SSE 不使用完整 read()。
@@ -72,9 +71,9 @@ conn.close()
 
 SSE 独立连接：GET 原事件 URL，增加 Accept: text/event-stream 与 Last-Event-ID，按 `response.readline()` 增量解析完整空行分隔事件，复用现有 `{seq,kind,payload}` 解析与裁剪 snapshot 逻辑。中断只断开连接；取消任务必须调用节点 cancel API。POST 失去响应后查询或重提原稳定 task_id，不能创建新任务或由代理自动重放。
 
-CONNECT 的其他客户端直接连接同一本机 gateway，发送带独立 Proxy-Authorization 的 CONNECT；200 后使用同一个 socket 的二进制协议。TLS 应校验实际服务证书与明确 server name，不能为适配 tc 而禁用证书验证。
+CONNECT 的其他客户端直接连接同一本机 gateway，发送无需代理凭证的 CONNECT；200 后使用同一个 socket 的二进制协议。TLS 应校验实际服务证书与明确 server name，不能为适配 tc 而禁用证书验证。
 
-Python 集成验收需专门覆盖：tc 原始大小写/长地址；两套 Authorization 分离；SSE 首事件延迟、断流游标恢复；已受理 POST 响应丢失；超时/取消/关闭；网关关闭时停止新提交但保留已受理任务恢复语义。
+Python 集成验收需专门覆盖：tc 原始大小写/长地址；业务 Authorization 保留、遗留 Proxy-Authorization 剥离；SSE 首事件延迟、断流游标恢复；已受理 POST 响应丢失；超时/取消/关闭；网关关闭时停止新提交但保留已受理任务恢复语义。
 
 ## 后续二：真实双节点 staging 验收（另行授权）
 

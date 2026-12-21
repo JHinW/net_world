@@ -2,7 +2,7 @@
 
 Start net_world with --gateway-listen=127.0.0.1:19200,
 --gateway-peers=demo=<tc-address> and --gateway-ports=<remote-http-port>.
-Set TAILCAT_GATEWAY_TOKEN for the gateway and this client (32+ characters).
+No local proxy token is required; remote services own business authentication.
 The remote node must explicitly expose its loopback HTTP service port.
 
 Example (no real credentials or addresses):
@@ -20,13 +20,13 @@ Python uses only its standard library; it does not implement tailcat itself.
     conn.request('GET', '/health')
   本例：Python -> 本机 net_world 网关 -> tailcat 隧道 -> 远端 HTTP 服务。
     conn = http.client.HTTPConnection('127.0.0.1', 19200)
-    conn.request('GET', 'http://<tc-address>:8080/health',
-                 headers={'Proxy-Authorization': 'Bearer <gateway-token>'})
+    conn.request('GET', 'http://<tc-address>:8080/health')
 
   1. TCP 连接目标是本机网关，不是 tc 地址；tc 是隧道能力地址，不是 DNS 域名。
   2. 发给代理的请求目标是完整 URL（absolute-form），而非直接请求常用的 /path。
-  3. Proxy-Authorization 只认证本机网关，由网关移除后再转发；它不是远端
-     业务 API 的 Authorization。远端服务若有业务鉴权，仍需单独提供相应凭证。
+  3. 本机网关不再要求 Proxy-Authorization。远端服务若有业务鉴权，仍由服务
+     自己验证 Authorization、Cookie 等；本示例没有业务凭证命令行参数。
+     其他本机进程也能访问允许列表中的目标，不应把 loopback 当作用户隔离。
   4. 目标 tc 地址和端口需在网关允许列表中，远端节点也需显式暴露该端口。
   5. GET/POST、路径、正文、状态码等仍是标准 HTTP，远端 HTTP API 无需因此改写。
      本例仅支持 HTTP；HTTPS 需要另行实现 CONNECT 后的 TLS 握手和证书验证。
@@ -38,7 +38,6 @@ from __future__ import annotations
 import argparse
 import http.client
 import ipaddress
-import os
 import sys
 from urllib.parse import urlsplit
 
@@ -60,7 +59,7 @@ def local_gateway(value: str) -> tuple[str, int]:
 
 
 def request_http(*, tc_address: str, port: int, path: str, gateway: str,
-                 token: str, method: str = 'GET', data: bytes | None = None,
+                 method: str = 'GET', data: bytes | None = None,
                  content_type: str = 'application/octet-stream', timeout: float = 30,
                  max_bytes: int = 8 * 1024 * 1024) -> tuple[int, str, bytes]:
     """One request, no redirects or automatic retries; bounded response body."""
@@ -73,8 +72,6 @@ def request_http(*, tc_address: str, port: int, path: str, gateway: str,
         raise ValueError('path must start with /, without a fragment or control characters')
     if not method.isascii() or not method.isalpha():
         raise ValueError('invalid HTTP method')
-    if len(token) < 32 or any(c in token for c in '\r\n'):
-        raise ValueError('set an independent TAILCAT_GATEWAY_TOKEN of at least 32 characters')
     if timeout <= 0 or max_bytes <= 0:
         raise ValueError('timeout and response limit must be positive')
     host, gateway_port = local_gateway(gateway)
@@ -83,10 +80,10 @@ def request_http(*, tc_address: str, port: int, path: str, gateway: str,
     conn = http.client.HTTPConnection(host, gateway_port, timeout=timeout)
     try:
         # 与 conn.request('GET', '/health') 不同：HTTP 代理需要完整目标 URL。
-        # Proxy-Authorization 只发给网关，网关会移除它，不替代远端业务鉴权。
+        # 本机代理无需认证；业务身份应由远端 HTTP 服务验证。
         # Explicit absolute-form proxy request: never resolve tc through DNS.
         conn.request(method.upper(), f'http://{authority}{path}', body=data,
-                     headers={'Host': authority, 'Proxy-Authorization': f'Bearer {token}',
+                     headers={'Host': authority,
                               'Content-Type': content_type, 'Connection': 'close'})
         response = conn.getresponse()
         body = response.read(max_bytes + 1)
@@ -114,14 +111,13 @@ def main() -> int:
     try:
         status, reason, body = request_http(
             tc_address=args.tc_address, port=args.port, path=args.path, gateway=args.gateway,
-            token=os.environ.get('TAILCAT_GATEWAY_TOKEN', ''), method=args.method,
+            method=args.method,
             data=args.data.encode('utf-8') if args.data is not None else None,
             content_type=args.content_type, timeout=args.timeout, max_bytes=args.max_bytes)
         print(f'HTTP {status} {reason}')
         text = body.decode('utf-8', errors='replace')
-        # Avoid echoing capability addresses/credentials from an error response.
-        text = text.replace(args.tc_address, '[tc-address]').replace(
-            os.environ.get('TAILCAT_GATEWAY_TOKEN', '') or '\x00', '[gateway-token]')
+        # Avoid echoing capability addresses from an error response.
+        text = text.replace(args.tc_address, '[tc-address]')
         print(text)
         return 0 if 200 <= status < 300 else 1
     except ValueError as exc:
