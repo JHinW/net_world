@@ -100,18 +100,22 @@ TAILCAT_ENV_FILE=.env.custom ./net_world
 
 ## 项目结构
 
+根目录只承担命令行入口；`core/` 按能力划分 Go 包，模块测试随实现放置。`web/`、`scripts/`、`demo/` 保留各自的浏览器、构建和示例入口，不依赖根 `package main`。原有 `go build .`、`go run .` 与 `-ldflags "-X main.buildVersion=..."` 版本注入方式保持兼容。
+
 ```text
 .
-├── main.go             # CLI 入口、参数解析与 BridgeApp 编排
-├── inbound.go          # InboundGateway：入站网关、端口暴露与 SSH 服务
-├── ssh_server.go       # 内置零依赖 SSH Server（支持 VS Code 端口转发、Unix Socket 转发与 SFTP）
-├── ssh_pty_unix.go     # Unix/macOS PTY 终端与会话环境实现
-├── ssh_pty_windows.go  # Windows 会话环境实现
-├── outbound.go         # OutboundMultiplexer：基于 stdin/stdout 的出站多路复用器
-├── client.go           # StandaloneClient：ssh / ssh-config / vscode / connect / forward 客户端实现
-├── identity.go         # IdentityVault：服务端/客户端密钥、SSH 私钥与地址解析
-├── envfile.go          # 自定义 .env 文件解析器
-├── bridge_test.go      # 单元测试
+├── main.go             # CLI 入口、参数解析、版本注入与子命令分发
+├── core/               # 可复用的原生核心能力，测试与模块放在一起
+│   ├── bridge/         # BridgeApp 编排、入站/出站、AppLink、Endpoint、TCP 与 HTTP/CONNECT 网关
+│   ├── client/         # StandaloneClient：ssh / ssh-config / vscode / connect / forward
+│   ├── config/         # 环境文件加载与配置读取
+│   ├── framing/        # JSONL 帧边界、大小限制、协议版本与统计
+│   ├── identity/       # 密钥、DERP 缓存、tc 地址解析与连接候选
+│   ├── logging/        # 日志文件写入与轮转
+│   └── sshserver/      # 内置 SSH、SFTP 和 Unix/Windows 平台会话实现
+├── web/                # 独立浏览器入口、WASM 传输与静态网页；dist 为构建产物
+├── scripts/            # 网页构建、回归测试与隔离联调入口
+├── demo/               # Python HTTP 网关客户端示例及说明
 ├── doc/                # 专题文档（含 VS Code Remote - SSH 支持指南）
 ├── .env.example        # 环境变量配置模板
 ├── go.mod / go.sum     # Go 模块依赖定义

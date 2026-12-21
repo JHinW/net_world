@@ -30,9 +30,9 @@ Python / 其他客户端
 
 ## 本地实现与验收
 
-1. **TCP 核心**：`transport_tcp.go` 与测试。独立、复用、数量有界的 Tailcat 客户端池；候选 DERP 按顺序尝试；遵守整体 context deadline；并发拨号/退出/活动连接清理不关闭仍在使用的会话。
-2. **HTTP / CONNECT**：`transport_gateway.go` 与测试。无本机代理认证，保留节点与端口白名单；流式 HTTP/SSE；双向 CONNECT；禁止 DNS/环境代理/自动重定向；剥离 hop-by-hop、Proxy-*、Forwarded/X-Forwarded-*；有限并发、拨号/响应头/空闲超时、排空关闭。
-3. **运行时**：`transport_gateway_runtime.go`、运行时测试与 `main.go`。默认关闭；开启时仅绑定 literal loopback IP。配置错误或端口冲突明确失败；网关运行中故障让 bridge 返回错误，而不是静默丢失入口。关闭普通 HTTP 与 hijacked CONNECT 后关闭独立 TCP 客户端池。
+1. **TCP 核心**：`core/bridge/transport_tcp.go` 与测试。独立、复用、数量有界的 Tailcat 客户端池；候选 DERP 按顺序尝试；遵守整体 context deadline；并发拨号/退出/活动连接清理不关闭仍在使用的会话。
+2. **HTTP / CONNECT**：`core/bridge/transport_gateway.go` 与测试。无本机代理认证，保留节点与端口白名单；流式 HTTP/SSE；双向 CONNECT；禁止 DNS/环境代理/自动重定向；剥离 hop-by-hop、Proxy-*、Forwarded/X-Forwarded-*；有限并发、拨号/响应头/空闲超时、排空关闭。
+3. **运行时**：`core/bridge/transport_gateway_runtime.go`、运行时测试与 `main.go`。默认关闭；开启时仅绑定 literal loopback IP。配置错误或端口冲突明确失败；网关运行中故障让 bridge 返回错误，而不是静默丢失入口。关闭普通 HTTP 与 hijacked CONNECT 后关闭独立 TCP 客户端池。
 4. **验收结果（本地源码阶段）**：基于 v0.0.4 的未修改基线测试通过；新增测试及全量 `go test -count=5 ./...` 通过；`go vet ./...` 通过；`CGO_ENABLED=0` 交叉编译 Windows/amd64 与 macOS/arm64 通过；`gofmt` 与 `git diff --check` 通过。Windows 本机无可用 C 编译器且 `CGO_ENABLED=0`，`go test -race` 无法执行，未声称 race 通过。测试中的 HTTP/TCP 使用真实本机 socket 与可注入 fake dialer，不是生产 Tailcat 跨机验证。为稳定 Windows 重复测试，仅调整现有测试同步（`endpoint_test.go`），不改变 Mesh 协议行为。
 
 ## 配置契约（未应用到生产）

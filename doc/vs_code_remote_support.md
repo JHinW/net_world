@@ -12,7 +12,7 @@ VS Code Remote - SSH 连接远端主机时需要以下完整能力：
 3. **Unix Domain Socket 转发（`direct-streamlocal@openssh.com`）**：支持 VS Code 的 Socket 监听模式（`remote.SSH.remoteServerListenOnSocket`）。
 4. **SFTP 子系统与 SSH Agent 转发**：支持文件同步与远端 Git SSH 认证。
 
-`net_world` 在 [ssh_server.go](../ssh_server.go) 中内置了完整支持上述全部协议扩展的 SSH Server（`--ssh-mode=builtin`，默认开启），同时也支持将 22 端口代理至远端系统 OpenSSH `sshd`（`--ssh-mode=local`）。
+`net_world` 在 [core/sshserver/ssh_server.go](../core/sshserver/ssh_server.go) 中内置了完整支持上述全部协议扩展的 SSH Server（`--ssh-mode=builtin`，默认开启），同时也支持将 22 端口代理至远端系统 OpenSSH `sshd`（`--ssh-mode=local`）。
 
 ---
 
