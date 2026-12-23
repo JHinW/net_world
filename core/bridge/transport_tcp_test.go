@@ -315,13 +315,30 @@ func TestTCPTransportConcurrentPoolHardBound(t *testing.T) {
 
 func TestTCPTransportConcurrentReuse(t *testing.T) {
 	var created atomic.Int32
-	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) { return tcpNewTestConn(), nil }}
+	var coldOverlap atomic.Bool
+	coldStarted, coldRelease := make(chan struct{}), make(chan struct{})
+	var coldOnce sync.Once
+	var coldDone atomic.Bool
+	var client *tcpTestClient
+	client = &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		if !coldDone.Load() {
+			if client.active.Load() > 1 {
+				coldOverlap.Store(true)
+			}
+			coldOnce.Do(func() { close(coldStarted) })
+			<-coldRelease
+			coldDone.Store(true)
+		}
+		return tcpNewTestConn(), nil
+	}}
 	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { created.Add(1); return client, nil })
 	target := tcpTestTarget(t, 1)
 	results := make(chan tcpDialResult, 40)
 	for i := 0; i < cap(results); i++ {
 		go func() { conn, err := d.DialTCP(t.Context(), target); results <- tcpDialResult{conn, err} }()
 	}
+	tcpAwait(t, coldStarted)
+	close(coldRelease)
 	for i := 0; i < cap(results); i++ {
 		r := tcpAwait(t, results)
 		if r.err != nil {
@@ -329,8 +346,8 @@ func TestTCPTransportConcurrentReuse(t *testing.T) {
 		}
 		_ = r.conn.Close()
 	}
-	if created.Load() != 1 || client.calls.Load() != 40 || client.maxActive.Load() != 1 {
-		t.Fatal("concurrent peer startup/dials were not serialized and reused")
+	if created.Load() != 1 || client.calls.Load() != 40 || coldOverlap.Load() {
+		t.Fatal("concurrent peer cold startup was not serialized and reused")
 	}
 }
 
@@ -509,16 +526,22 @@ func TestTCPTransportCancellationRetainsInFlightLease(t *testing.T) {
 }
 
 func TestTCPTransportCloseConcurrentWithDialAndStreams(t *testing.T) {
-	warm, late := tcpNewTestConn(), tcpNewTestConn()
-	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	warm := tcpNewTestConn()
+	var lateMu sync.Mutex
+	var lates []*tcpTestConn
+	started, canceled, release := make(chan struct{}, 2), make(chan struct{}, 2), make(chan struct{})
 	var releaseOnce sync.Once
 	client := &tcpTestClient{closeErr: errors.New("tcSECRET nodekey:SECRET"), dial: func(ctx context.Context, port uint16) (net.Conn, error) {
 		if port == 8080 {
 			return warm, nil
 		}
-		close(started)
+		late := tcpNewTestConn()
+		lateMu.Lock()
+		lates = append(lates, late)
+		lateMu.Unlock()
+		started <- struct{}{}
 		<-ctx.Done()
-		close(canceled)
+		canceled <- struct{}{}
 		<-release
 		return late, nil
 	}}
@@ -535,9 +558,11 @@ func TestTCPTransportCloseConcurrentWithDialAndStreams(t *testing.T) {
 	tcpAwait(t, started)
 	waiter := make(chan tcpDialResult, 1)
 	go func() { conn, err := d.DialTCP(t.Context(), target); waiter <- tcpDialResult{conn, err} }()
+	tcpAwait(t, started)
 	closed := make(chan error, 2)
 	go func() { closed <- d.Close() }()
 	go func() { closed <- d.Close() }()
+	tcpAwait(t, canceled)
 	tcpAwait(t, canceled)
 	tcpAwait(t, warm.closed)
 	for _, ch := range []chan tcpDialResult{result, waiter} {
@@ -558,16 +583,24 @@ func TestTCPTransportCloseConcurrentWithDialAndStreams(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		tcpAssertSafe(t, tcpAwait(t, closed), "tcSECRET", "nodekey:SECRET")
 	}
-	tcpAwait(t, late.closed)
-	if client.closeRace.Load() || client.closes.Load() != 1 || late.closes.Load() != 1 {
-		t.Fatal("shutdown raced SDK initialization or leaked late socket")
+	lateMu.Lock()
+	snapshot := append([]*tcpTestConn(nil), lates...)
+	lateMu.Unlock()
+	if len(snapshot) != 2 {
+		t.Fatalf("expected 2 concurrent warm dials, got %d", len(snapshot))
+	}
+	for _, late := range snapshot {
+		tcpAwait(t, late.closed)
+		if late.closes.Load() != 1 || late.writes.Load() != 0 {
+			t.Fatal("shutdown leaked late socket or replayed bytes")
+		}
+	}
+	if client.closeRace.Load() || client.closes.Load() != 1 {
+		t.Fatal("shutdown raced in-flight SDK dials")
 	}
 	_ = conn.Close()
 	if warm.closes.Load() != 1 {
 		t.Fatal("active socket closed more than once")
-	}
-	if late.writes.Load() != 0 {
-		t.Fatal("shutdown dial replayed bytes")
 	}
 }
 
@@ -816,4 +849,223 @@ func TestTCPTransportNilStreamDetection(t *testing.T) {
 	if isNilConn(&tcpPoisonStream{}) || isNilConn(tcpNewTestConn()) {
 		t.Fatal("usable streams must not be treated as nil")
 	}
+}
+
+// Once a candidate is warm, a hung dial must never block concurrent dials to
+// the same peer.
+func TestTCPTransportWarmHungDialDoesNotBlockSamePeer(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	hungStarted := make(chan struct{})
+	var call atomic.Int32
+	client := &tcpTestClient{dial: func(ctx context.Context, port uint16) (net.Conn, error) {
+		n := call.Add(1)
+		if n == 1 {
+			return tcpNewTestConn(), nil // warm up
+		}
+		if port == 9001 {
+			close(hungStarted)
+			<-ctx.Done()
+			return (*tcpPoisonStream)(nil), ctx.Err()
+		}
+		return tcpNewTestConn(), nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	first, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+
+	hungTarget := TransportTarget{Node: target.Node, Port: 9001}
+	hungCtx, hungCancel := context.WithCancel(t.Context())
+	defer hungCancel()
+	hungDone := make(chan error, 1)
+	go func() {
+		_, err := d.DialTCP(hungCtx, hungTarget)
+		hungDone <- err
+	}()
+	tcpAwait(t, hungStarted)
+
+	fastCtx, fastCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer fastCancel()
+	conn, err := d.DialTCP(fastCtx, target)
+	if err != nil {
+		t.Fatalf("concurrent warm dial was blocked by hung dial on same peer: %v", err)
+	}
+	_ = conn.Close()
+	if client.maxActive.Load() < 2 {
+		t.Fatalf("expected concurrent warm dials, maxActive=%d", client.maxActive.Load())
+	}
+	hungCancel()
+	if !errors.Is(tcpAwait(t, hungDone), context.Canceled) {
+		t.Fatal("hung dial did not cancel cleanly")
+	}
+}
+
+// Warm timeout tiering: a single hung warm attempt times out at warmDialTimeout
+// and retries once within the caller's remaining deadline, recovering without
+// failing the caller or waiting for the full cold-start timeout.
+func TestTCPTransportWarmTimeoutRetriesOnceAndRecovers(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var attempt atomic.Int32
+	client := &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+		switch attempt.Add(1) {
+		case 1:
+			return tcpNewTestConn(), nil // cold start
+		case 2:
+			<-ctx.Done() // simulate random warm hang
+			return (*tcpPoisonStream)(nil), ctx.Err()
+		default:
+			return tcpNewTestConn(), nil // retry succeeds immediately
+		}
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	d.warmDialTimeout = 40 * time.Millisecond
+
+	warm, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = warm.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := d.DialTCP(ctx, target)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected warm retry to recover, got error: %v", err)
+	}
+	_ = conn.Close()
+	if client.calls.Load() != 3 {
+		t.Fatalf("expected 1 warm-up + 1 hung + 1 retry = 3 calls, got %d", client.calls.Load())
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("warm retry took too long (%v); did not cap warm attempt", elapsed)
+	}
+}
+
+// When both warm attempts hang, DialTCP fails after two warm caps rather than
+// retrying indefinitely or stalling for the full caller timeout.
+func TestTCPTransportWarmTimeoutBoundsPersistentHang(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var attempt atomic.Int32
+	client := &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+		if attempt.Add(1) == 1 {
+			return tcpNewTestConn(), nil
+		}
+		<-ctx.Done()
+		return (*tcpPoisonStream)(nil), ctx.Err()
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	d.warmDialTimeout = 35 * time.Millisecond
+
+	warm, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = warm.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := d.DialTCP(ctx, target)
+	elapsed := time.Since(start)
+	if conn != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got conn=%v err=%v", conn, err)
+	}
+	if client.calls.Load() != 3 {
+		t.Fatalf("expected 1 warm-up + 2 capped attempts = 3 calls, got %d", client.calls.Load())
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("persistent warm hang waited for caller timeout (%v)", elapsed)
+	}
+}
+
+// Fast non-timeout errors (such as connection refused) must not be retried, and
+// short caller deadlines below warmDialTimeout must never be extended.
+func TestTCPTransportWarmNoRetryOnFastErrorOrShortDeadline(t *testing.T) {
+	t.Run("fast error", func(t *testing.T) {
+		target := tcpTestTarget(t, 1)
+		var attempt atomic.Int32
+		client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+			if attempt.Add(1) == 1 {
+				return tcpNewTestConn(), nil
+			}
+			return nil, errors.New("connection refused")
+		}}
+		d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+		d.warmDialTimeout = 40 * time.Millisecond
+		warm, err := d.DialTCP(t.Context(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = warm.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if conn, err := d.DialTCP(ctx, target); conn != nil || err == nil {
+			t.Fatal("expected fast error to fail")
+		}
+		if client.calls.Load() != 2 {
+			t.Fatalf("fast error must not retry; got %d calls", client.calls.Load())
+		}
+	})
+
+	t.Run("short caller deadline", func(t *testing.T) {
+		target := tcpTestTarget(t, 1)
+		var attempt atomic.Int32
+		client := &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+			if attempt.Add(1) == 1 {
+				return tcpNewTestConn(), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+		d.warmDialTimeout = 500 * time.Millisecond
+		warm, err := d.DialTCP(t.Context(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = warm.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		conn, err := d.DialTCP(ctx, target)
+		if conn != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected caller DeadlineExceeded, got conn=%v err=%v", conn, err)
+		}
+		if time.Since(start) >= 300*time.Millisecond {
+			t.Fatal("warm dial extended caller's short deadline")
+		}
+		if client.calls.Load() != 2 {
+			t.Fatalf("short caller deadline must not retry; got %d calls", client.calls.Load())
+		}
+	})
+}
+
+// Cold startup keeps the caller's full deadline budget instead of being cut off
+// by warmDialTimeout.
+func TestTCPTransportColdStartUsesFullCallerBudget(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	client := &tcpTestClient{dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+		select {
+		case <-time.After(80 * time.Millisecond):
+			return tcpNewTestConn(), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	d.warmDialTimeout = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	conn, err := d.DialTCP(ctx, target)
+	if err != nil {
+		t.Fatalf("cold startup was cut off by warmDialTimeout: %v", err)
+	}
+	_ = conn.Close()
 }
