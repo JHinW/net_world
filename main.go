@@ -65,6 +65,8 @@ Flags:
   --gateway-peers=<alias=tc,...>     Exact gateway peer registry (or TAILCAT_GATEWAY_PEERS)
   --gateway-ports=<port,...>         Required outbound port allowlist (or TAILCAT_GATEWAY_PORTS)
                                      No local proxy authentication; remote services own business authentication
+  --relay-map=<listen=peer:port,...> Protocol-agnostic TCP port relay on loopback (or TAILCAT_RELAY_MAP);
+                                     e.g. 127.0.0.1:15432=win:5432; peers come from --gateway-peers; disabled by default
   --log-file=<path>                  Append bridge logs to this file with rotation (or TAILCAT_LOG_FILE); no shell redirection needed
   --log-max-bytes=<n>                Rotate --log-file past this size (default 5242880)
   --log-backups=<n>                  Keep this many rotated files (default 3)
@@ -103,6 +105,7 @@ func main() {
 		gatewayListenFlag string
 		gatewayPeersFlag  string
 		gatewayPortsFlag  string
+		relayMapFlag      string
 		logFileFlag       string
 		logMaxBytesFlag   string
 		logBackupsFlag    string
@@ -151,6 +154,11 @@ func main() {
 			gatewayPeersFlag = strings.TrimPrefix(arg, "--gateway-peers=")
 		case strings.HasPrefix(arg, "--gateway-ports="):
 			gatewayPortsFlag = strings.TrimPrefix(arg, "--gateway-ports=")
+		case strings.HasPrefix(arg, "--relay-map="):
+			relayMapFlag = strings.TrimPrefix(arg, "--relay-map=")
+		case arg == "--relay-map" && i+1 < len(os.Args):
+			i++
+			relayMapFlag = os.Args[i]
 		case strings.HasPrefix(arg, "--control-port="):
 			controlPortFlag = strings.TrimPrefix(arg, "--control-port=")
 		case strings.HasPrefix(arg, "--log-file="):
@@ -255,6 +263,7 @@ func main() {
 		GatewayListen:         cmp.Or(gatewayListenFlag, os.Getenv("TAILCAT_GATEWAY_LISTEN")),
 		GatewayPeers:          cmp.Or(gatewayPeersFlag, os.Getenv("TAILCAT_GATEWAY_PEERS")),
 		GatewayPorts:          cmp.Or(gatewayPortsFlag, os.Getenv("TAILCAT_GATEWAY_PORTS")),
+		RelayMap:              cmp.Or(relayMapFlag, os.Getenv("TAILCAT_RELAY_MAP")),
 		LogFile:               cmp.Or(logFileFlag, os.Getenv("TAILCAT_LOG_FILE")),
 		LogMaxBytes:           parseInt64Arg(logMaxBytesFlag, 5*1024*1024),
 		LogBackups:            int(parseInt64Arg(logBackupsFlag, 3)),

@@ -36,6 +36,7 @@ type BridgeApp struct {
 	GatewayListen         string
 	GatewayPeers          string
 	GatewayPorts          string
+	RelayMap              string
 	LogFile               string
 	LogMaxBytes           int64
 	LogBackups            int
@@ -96,6 +97,13 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	}
 	if gateway != nil {
 		defer gateway.Close()
+	}
+	relay, err := a.startPortRelay()
+	if err != nil {
+		return err
+	}
+	if relay != nil {
+		defer relay.Close()
 	}
 	nodeID := strings.TrimSpace(os.Getenv("MESH_NODE_ID"))
 	if nodeID == "" {
@@ -185,10 +193,16 @@ func (a *BridgeApp) RunBridge(ctx context.Context, localPort uint16) error {
 	if gateway != nil {
 		gatewayErrors = gateway.errors
 	}
+	var relayErrors <-chan error
+	if relay != nil {
+		relayErrors = relay.errors
+	}
 
 	select {
 	case <-gatewayErrors:
 		return fmt.Errorf("transport gateway listener stopped")
+	case <-relayErrors:
+		return fmt.Errorf("port relay listener stopped")
 	case <-done:
 		return nil
 	case <-sigCh:

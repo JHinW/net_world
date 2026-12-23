@@ -22,11 +22,11 @@ func (a *BridgeApp) startTransportGateway() (*gatewayRuntime, error) {
 	if a.GatewayListen == "" {
 		return nil, nil
 	}
-	addr, err := gatewayListenAddress(a.GatewayListen)
+	addr, err := loopbackListenAddress(a.GatewayListen)
 	if err != nil {
 		return nil, err
 	}
-	peers, err := parseGatewayPeers(a.GatewayPeers)
+	peers, err := parseTransportPeers(a.GatewayPeers)
 	if err != nil {
 		return nil, err
 	}

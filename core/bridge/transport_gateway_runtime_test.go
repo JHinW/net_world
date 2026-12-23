@@ -33,7 +33,7 @@ func TestGatewayActivityExtendsBothTunnelDirections(t *testing.T) {
 	defer left.Close()
 	defer right.Close()
 	spy := &gatewayDeadlineSpy{Conn: left}
-	wrapped := &gatewayConn{Conn: spy, idle: time.Second}
+	wrapped := &idleConn{Conn: spy, idle: time.Second}
 	done := make(chan error, 1)
 	go func() { _, err := right.Write([]byte{1}); done <- err }()
 	if _, err := wrapped.Read(make([]byte, 1)); err != nil {
@@ -63,12 +63,12 @@ func TestGatewayRuntimeDisabledByDefault(t *testing.T) {
 
 func TestGatewayListenRequiresLiteralLoopback(t *testing.T) {
 	for _, addr := range []string{"0.0.0.0:19103", "192.0.2.1:19103", "localhost:19103", "127.0.0.1:0", "127.0.0.1:invalid", "127.0.0.1"} {
-		if _, err := gatewayListenAddress(addr); err == nil {
+		if _, err := loopbackListenAddress(addr); err == nil {
 			t.Errorf("unsafe listen accepted: %s", addr)
 		}
 	}
 	for _, addr := range []string{"127.0.0.1:19103", "[::1]:19103"} {
-		if _, err := gatewayListenAddress(addr); err != nil {
+		if _, err := loopbackListenAddress(addr); err != nil {
 			t.Errorf("loopback rejected: %s", addr)
 		}
 	}
@@ -81,7 +81,7 @@ func TestGatewayRegistryParsersRejectUnsafeDefaults(t *testing.T) {
 		}
 	}
 	for _, spec := range []string{"", "node", "node=", "=tc", "node=tc,node=tc"} {
-		if _, err := parseGatewayPeers(spec); err == nil {
+		if _, err := parseTransportPeers(spec); err == nil {
 			t.Error("invalid peer registry accepted")
 		}
 	}

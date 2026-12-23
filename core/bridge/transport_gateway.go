@@ -45,7 +45,7 @@ type TransportGateway struct {
 	mu        sync.Mutex
 	closed    bool
 	active    int
-	conns     map[*gatewayConn]struct{}
+	conns     map[*idleConn]struct{}
 	responses map[*gatewayResponseState]struct{}
 	workers   sync.WaitGroup
 }
@@ -75,23 +75,12 @@ func NewTransportGateway(cfg GatewayConfig, dialer TCPDialer) (*TransportGateway
 	}
 	cfg.Peers = peerCopy
 	cfg.Ports = append([]uint16(nil), cfg.Ports...)
-	g := &TransportGateway{cfg: cfg, nodes: make(map[string]string), ports: make(map[uint16]bool), dialer: dialer, conns: make(map[*gatewayConn]struct{}), responses: make(map[*gatewayResponseState]struct{})}
-	for alias, raw := range cfg.Peers {
-		if alias == "" || strings.ContainsAny(alias, ":/@?#\\ \t\r\n") || strings.TrimSpace(raw) != raw {
-			return nil, errors.New("invalid gateway peer registry")
-		}
-		if _, err := tailcat.ParseAddr(tailcat.Addr(raw)); err != nil {
-			return nil, errors.New("invalid gateway peer address")
-		}
-		if old, ok := g.nodes[alias]; ok && old != raw {
-			return nil, errors.New("ambiguous gateway peer")
-		}
-		g.nodes[alias] = raw
-		if old, ok := g.nodes[raw]; ok && old != raw {
-			return nil, errors.New("ambiguous gateway peer")
-		}
-		g.nodes[raw] = raw
+	g := &TransportGateway{cfg: cfg, ports: make(map[uint16]bool), dialer: dialer, conns: make(map[*idleConn]struct{}), responses: make(map[*gatewayResponseState]struct{})}
+	nodes, err := newPeerRegistry(cfg.Peers)
+	if err != nil {
+		return nil, err
 	}
+	g.nodes = nodes
 	for _, p := range cfg.Ports {
 		if p == 0 {
 			return nil, errors.New("invalid gateway port")
@@ -288,14 +277,15 @@ func (g *TransportGateway) dial(ctx context.Context, target TransportTarget) (ne
 	return wrapped, nil
 }
 
-func (g *TransportGateway) track(conn net.Conn) (*gatewayConn, error) {
+func (g *TransportGateway) track(conn net.Conn) (*idleConn, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
 		_ = conn.Close()
 		return nil, errors.New("gateway closed")
 	}
-	c := &gatewayConn{Conn: conn, gateway: g, idle: g.cfg.IdleTimeout}
+	c := &idleConn{Conn: conn, idle: g.cfg.IdleTimeout}
+	c.remove = func() { g.mu.Lock(); delete(g.conns, c); g.mu.Unlock() }
 	g.conns[c] = struct{}{}
 	return c, nil
 }
@@ -447,7 +437,7 @@ func (g *TransportGateway) Close(ctx context.Context) error {
 	g.mu.Lock()
 	g.closed = true
 	g.cancel()
-	conns := make([]*gatewayConn, 0, len(g.conns))
+	conns := make([]*idleConn, 0, len(g.conns))
 	for c := range g.conns {
 		conns = append(conns, c)
 	}
@@ -473,46 +463,76 @@ func (g *TransportGateway) Close(ctx context.Context) error {
 	}
 }
 
-type gatewayConn struct {
+// idleConn is a frontend-owned socket: activity in either direction extends one
+// shared idle deadline, including one-way streams whose reverse direction is
+// deliberately quiet. Close removes it from its owner exactly once.
+type idleConn struct {
 	net.Conn
-	gateway *TransportGateway
-	idle    time.Duration
-	once    sync.Once
+	idle   time.Duration
+	once   sync.Once
+	remove func()
 }
 
-// Activity in either direction keeps a full-duplex tunnel alive, including
-// one-way streaming protocols whose reverse direction is deliberately quiet.
-func (c *gatewayConn) Read(p []byte) (int, error) {
+func (c *idleConn) Read(p []byte) (int, error) {
 	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
 	return c.Conn.Read(p)
 }
-func (c *gatewayConn) Write(p []byte) (int, error) {
+func (c *idleConn) Write(p []byte) (int, error) {
 	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
 	return c.Conn.Write(p)
 }
-func (c *gatewayConn) CloseWrite() error {
+func (c *idleConn) CloseWrite() error {
 	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return half.CloseWrite()
 	}
 	return c.Close()
 }
-func (c *gatewayConn) Close() error {
+func (c *idleConn) Close() error {
 	var err error
-	c.once.Do(func() { err = c.Conn.Close(); c.gateway.mu.Lock(); delete(c.gateway.conns, c); c.gateway.mu.Unlock() })
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		if c.remove != nil {
+			c.remove()
+		}
+	})
 	return err
 }
 
-// parseGatewayPeers intentionally does not read legacy peer capability files or
+// newPeerRegistry builds the exact, case-sensitive lookup every frontend
+// shares: an alias and its raw capability address both resolve to the same raw
+// address, and nothing else is reachable. There is no DNS fallback.
+func newPeerRegistry(peers map[string]string) (map[string]string, error) {
+	nodes := make(map[string]string, len(peers)*2)
+	for alias, raw := range peers {
+		if alias == "" || strings.ContainsAny(alias, ":/@?#\\ \t\r\n") || strings.TrimSpace(raw) != raw {
+			return nil, errors.New("invalid transport peer registry")
+		}
+		if _, err := tailcat.ParseAddr(tailcat.Addr(raw)); err != nil {
+			return nil, errors.New("invalid transport peer address")
+		}
+		if old, ok := nodes[alias]; ok && old != raw {
+			return nil, errors.New("ambiguous transport peer")
+		}
+		nodes[alias] = raw
+		if old, ok := nodes[raw]; ok && old != raw {
+			return nil, errors.New("ambiguous transport peer")
+		}
+		nodes[raw] = raw
+	}
+	return nodes, nil
+}
+
+// parseTransportPeers intentionally does not read legacy peer capability files or
 // trust a caller-supplied registry. Configuration is a private process setting.
-func parseGatewayPeers(spec string) (map[string]string, error) {
+func parseTransportPeers(spec string) (map[string]string, error) {
 	peers := make(map[string]string)
 	for _, entry := range strings.Split(spec, ",") {
 		alias, raw, ok := strings.Cut(strings.TrimSpace(entry), "=")
 		if !ok || alias == "" || raw == "" {
-			return nil, errors.New("invalid gateway peers")
+			return nil, errors.New("invalid transport peers")
 		}
 		if _, exists := peers[alias]; exists {
-			return nil, errors.New("duplicate gateway peer")
+			return nil, errors.New("duplicate transport peer")
 		}
 		peers[alias] = raw
 	}
@@ -537,15 +557,15 @@ func parseGatewayPorts(spec string) ([]uint16, error) {
 	return ports, nil
 }
 
-func gatewayListenAddress(spec string) (string, error) {
+func loopbackListenAddress(spec string) (string, error) {
 	host, port, err := net.SplitHostPort(spec)
 	if err != nil {
-		return "", errors.New("gateway listen must be a literal loopback IP and port")
+		return "", errors.New("listen address must be a literal loopback IP and port")
 	}
 	ip := net.ParseIP(host)
 	n, err := strconv.ParseUint(port, 10, 16)
 	if ip == nil || !ip.IsLoopback() || err != nil || n == 0 {
-		return "", errors.New("gateway listen must be a literal loopback IP and nonzero port")
+		return "", errors.New("listen address must be a literal loopback IP and nonzero port")
 	}
 	return net.JoinHostPort(host, port), nil
 }
