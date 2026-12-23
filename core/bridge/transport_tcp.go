@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -175,7 +176,7 @@ func (d *TailcatTCPDialer) DialTCP(ctx context.Context, target TransportTarget) 
 		select {
 		case result <- tcpDialResult{conn, err}:
 		case <-dialCtx.Done():
-			if conn != nil {
+			if !isNilConn(conn) {
 				_ = conn.Close()
 			}
 		}
@@ -183,7 +184,7 @@ func (d *TailcatTCPDialer) DialTCP(ctx context.Context, target TransportTarget) 
 	select {
 	case r := <-result:
 		if err := d.dialError(ctx, nil); err != nil {
-			if r.conn != nil {
+			if !isNilConn(r.conn) {
 				_ = r.conn.Close()
 			}
 			return nil, err
@@ -280,16 +281,22 @@ func (d *TailcatTCPDialer) dialCandidate(ctx context.Context, addr tailcat.Addr,
 		return nil, err
 	}
 	conn, err := candidate.client.DialTCPPort(ctx, port)
-	if err != nil || ctx.Err() != nil {
-		if conn != nil {
-			_ = conn.Close()
-		}
+	if err != nil {
+		// A stream that arrives together with an error is never touched: the
+		// SDK can hand back a typed-nil net.Conn here, and closing it
+		// dereferences nil netstack state and panics the whole process.
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	if conn == nil {
+	if ctx.Err() != nil {
+		if !isNilConn(conn) {
+			_ = conn.Close()
+		}
+		return nil, ctx.Err()
+	}
+	if isNilConn(conn) {
 		return nil, errors.New("TCP transport dial returned no stream")
 	}
 	return conn, nil
@@ -303,6 +310,23 @@ func (d *TailcatTCPDialer) dialError(ctx context.Context, err error) error {
 		return tcpSafeError("TCP transport dial canceled", ctx.Err())
 	}
 	return tcpSafeError("TCP transport dial failed", err)
+}
+
+// isNilConn reports whether a net.Conn interface holds no usable stream. An
+// aborted SDK dial can return a typed-nil pointer inside a non-nil interface,
+// which a plain `conn != nil` check accepts and every later method call on it
+// panics on. Such a value is never closed and never handed to a caller.
+func isNilConn(conn net.Conn) bool {
+	if conn == nil {
+		return true
+	}
+	value := reflect.ValueOf(conn)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return value.IsNil()
+	default:
+		return false
+	}
 }
 
 // Close cancels waiters/dials and immediately closes established streams. SDK

@@ -748,3 +748,72 @@ func TestTCPTransportStreamCarriesOnlyCallerBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// tcpPoisonStream stands in for a stream the transport must never touch: every
+// method panics, the way closing a typed-nil netstack connection does.
+type tcpPoisonStream struct{}
+
+func (*tcpPoisonStream) Read([]byte) (int, error)         { panic("read on unusable stream") }
+func (*tcpPoisonStream) Write([]byte) (int, error)        { panic("write on unusable stream") }
+func (*tcpPoisonStream) Close() error                     { panic("close on unusable stream") }
+func (*tcpPoisonStream) LocalAddr() net.Addr              { return tcpTestAddr("local") }
+func (*tcpPoisonStream) RemoteAddr() net.Addr             { return tcpTestAddr("remote") }
+func (*tcpPoisonStream) SetDeadline(time.Time) error      { return nil }
+func (*tcpPoisonStream) SetReadDeadline(time.Time) error  { return nil }
+func (*tcpPoisonStream) SetWriteDeadline(time.Time) error { return nil }
+
+// Regression: an aborted SDK dial can hand back a stream together with an
+// error, including a typed-nil net.Conn. Closing it panics inside the netstack
+// and kills the whole bridge process, so such a stream must never be touched.
+func TestTCPTransportNeverClosesStreamReturnedWithError(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	for name, stream := range map[string]net.Conn{
+		"typed nil": (*tcpPoisonStream)(nil),
+		"usable":    &tcpPoisonStream{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+				return stream, fmt.Errorf("%s nodekey:SECRET: %w", target.Node, context.DeadlineExceeded)
+			}}
+			d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+			conn, err := d.DialTCP(t.Context(), target)
+			if conn != nil {
+				t.Fatal("failed dial handed out a stream")
+			}
+			tcpAssertSafe(t, err, target.Node, "nodekey:SECRET")
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("safe timeout classification lost")
+			}
+			if len(d.streams) != 0 {
+				t.Fatal("failed dial left a tracked stream")
+			}
+		})
+	}
+}
+
+// Regression: a typed-nil stream returned without an error must be rejected
+// instead of being wrapped and handed to the relay, which would panic on it.
+func TestTCPTransportRejectsNilStreamFromSuccessfulDial(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return (*tcpPoisonStream)(nil), nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	conn, err := d.DialTCP(t.Context(), target)
+	if conn != nil || err == nil {
+		t.Fatal("typed-nil stream must be rejected")
+	}
+	tcpAssertSafe(t, err, target.Node)
+	if len(d.streams) != 0 {
+		t.Fatal("rejected stream remained tracked")
+	}
+}
+
+func TestTCPTransportNilStreamDetection(t *testing.T) {
+	if !isNilConn(nil) || !isNilConn((*tcpPoisonStream)(nil)) {
+		t.Fatal("nil streams must be detected")
+	}
+	if isNilConn(&tcpPoisonStream{}) || isNilConn(tcpNewTestConn()) {
+		t.Fatal("usable streams must not be treated as nil")
+	}
+}
