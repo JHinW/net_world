@@ -9,6 +9,12 @@
 #   * Upgrade one node at a time; after BOTH are upgraded, full bidirectional
 #     connectivity converges. Active streams through a restarting node drop and
 #     clients retry; the service as a whole stays available (per-node blip ~20s).
+#   * Windows upgrade runs as a DETACHED one-shot scheduled task (maintenance
+#     beacon -> stop -> bridge_build.py --prebuilt install -> start -> hello).
+#     SSH rides on the bridge, so a synchronous restart would sever the session;
+#     the detached applier survives it. Mac restart uses launchctl kickstart,
+#     which inherits the plist WorkingDirectory (.mesh) — never exec manually
+#     from another CWD, since .env / ../.env are resolved relative to CWD.
 #
 # Safety: defaults to DRY-RUN. Pass --apply to actually deploy. Old binaries are
 # kept beside the new ones; any failed health gate triggers rollback.
@@ -27,8 +33,12 @@ REPO="${REPO:-/Users/jhinw/WorkSpace/gitlab/net_world}"
 LARK="${LARK:-/Users/jhinw/WorkSpace/gitlab/lark-bot/sunrisezero/external/lark_bot}"
 MAC_BIN="${MAC_BIN:-$LARK/bin/mesh-bridge}"
 MAC_LABEL="${MAC_LABEL:-com.sunrisezero.meshbridge}"
-WIN_BIN="${WIN_BIN:-C:\\workspace\\stock_related\\sunrisezero\\external\\lark_bot\\bin\\mesh-bridge.exe}"
+WIN_ROOT="${WIN_ROOT:-C:\\workspace\\stock_related\\sunrisezero\\external\\lark_bot}"
+WIN_BIN="${WIN_BIN:-$WIN_ROOT\\bin\\mesh-bridge.exe}"
+WIN_DIR="${WIN_DIR:-$WIN_ROOT\\.mesh\\relay-migration-20261223}"
 WIN_TASK="${WIN_TASK:-SunriseZeroMeshBridge}"
+WIN_UPGRADE_TASK="${WIN_UPGRADE_TASK:-SunriseZeroMeshBridgeUpgradeOnce}"
+WIN_ROLLBACK_TASK="${WIN_ROLLBACK_TASK:-SunriseZeroMeshBridgeRollbackOnce}"
 WIN_HOST="${WIN_HOST:-admin@jhinw-pc}"          # resolved via mesh, not DNS
 SSH_KEY="${SSH_KEY:-$LARK/.mesh/ssh_id_ed25519}"
 CLIENT_KEY="${CLIENT_KEY:-$LARK/.mesh/jhinw.local.client.private.json}"
@@ -53,24 +63,36 @@ log() { print -r -- "[upgrade] $*"; }
 run() { if [ "$APPLY" = 1 ]; then eval "$@"; else log "DRY-RUN: $*"; fi; }
 
 # remote PowerShell helper (read-only unless --apply gates the caller)
-rps() { cat <<PS | REMOTE_TIMEOUT="${REMOTE_TIMEOUT:-60}" python3 -I "$REMOTE_PS"
+rps_stream() { REMOTE_TIMEOUT="${REMOTE_TIMEOUT:-60}" python3 -I "$REMOTE_PS"; }
+rps() { rps_stream <<PS
 $1
 PS
 }
 # remote WRITE helper: never touches production unless --apply
 rps_write() { if [ "$APPLY" = 1 ]; then rps "$1"; else log "DRY-RUN remote-write: $1"; fi; }
+rps_write_file() { if [ "$APPLY" = 1 ]; then rps_stream < "$1"; else log "DRY-RUN remote-write file: $1"; fi; }
+
+# literal placeholder substitution (preserves Windows backslashes; no sed escaping)
+subst() {
+  local t; t="$(cat "$1")"
+  t="${t//__ROOT__/$WIN_ROOT}"; t="${t//__DIR__/$WIN_DIR}"; t="${t//__BIN__/$WIN_BIN}"
+  t="${t//__TASK__/$WIN_TASK}"; t="${t//__UPTASK__/$WIN_UPGRADE_TASK}"; t="${t//__RBTASK__/$WIN_ROLLBACK_TASK}"
+  t="${t//__TAG__/$VER}"; t="${t//__COMMIT__/$COMMIT}"
+  print -r -- "$t" > "$1"
+}
 
 # ---- build release binaries --------------------------------------------------
 build() {
   log "building release binaries from ref=$REF"
-  local ver; ver="$(git -C "$REPO" describe --tags --always "$REF" 2>/dev/null || echo "$REF")"
-  local commit; commit="$(git -C "$REPO" rev-parse --short "$REF")"
+  VER="$(git -C "$REPO" describe --tags --always "$REF" 2>/dev/null || echo "$REF")"
+  COMMIT="$(git -C "$REPO" rev-parse "$REF")"
+  local short="${COMMIT:0:7}"
   if [ "$APPLY" = 1 ]; then
-    ( cd "$REPO" && GOOS=darwin GOARCH=arm64 go build -ldflags "-X main.buildVersion=${ver}+${commit}" -o "$STAGE/mesh-bridge-darwin" . )
-    ( cd "$REPO" && GOOS=windows GOARCH=amd64 go build -ldflags "-X main.buildVersion=${ver}+${commit}" -o "$STAGE/mesh-bridge.exe" . )
+    ( cd "$REPO" && GOOS=darwin GOARCH=arm64 go build -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge-darwin" . )
+    ( cd "$REPO" && GOOS=windows GOARCH=amd64 go build -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge.exe" . )
     log "built: $(ls -lh "$STAGE" | grep mesh-bridge | awk '{print $9, $5}')"
   else
-    log "DRY-RUN: would build darwin/arm64 + windows/amd64 (version ${ver}+${commit})"
+    log "DRY-RUN: would build darwin/arm64 + windows/amd64 (version ${VER}+${short})"
   fi
 }
 
@@ -107,25 +129,101 @@ rollback_mac() {
   run "launchctl kickstart -k gui/$(id -u)/$MAC_LABEL"
 }
 
-# ---- Windows node ------------------------------------------------------------
+# ---- Windows node (detached one-shot task; SSH rides on the bridge so a ------
+# ---- synchronous restart would sever the session — the applier runs local) --
 win_version() { rps '& (Get-Process mesh-bridge).Path --version' | sed -n 's/^STDOUT://p' | tr -d '\r' | grep -E '^v' || echo "?"; }
-transfer_win() {
-  # Transfer via SFTP over the mesh (ProxyCommand uses the mesh ssh transport).
-  log "Windows: transferring binary via SFTP-over-mesh"
+
+gen_applier() {  # detached upgrade applier: beacon -> stop -> install -> start -> hello
+  cat > "$STAGE/apply_upgrade.ps1" <<'PS'
+$ErrorActionPreference = "Continue"
+$root = "__ROOT__"; $dir = "__DIR__"; $log = "$dir\upgrade.log"
+Set-Location $root
+function Log($m) { "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m" | Out-File $log -Append -Encoding utf8 }
+Log "detached upgrade start"
+python -c "from pathlib import Path; from bot.mesh.store import LocalMaintenanceBeacon; LocalMaintenanceBeacon(Path('.mesh/bridge_maintenance.json')).mark(120)" 2>&1 | Out-File $log -Append -Encoding utf8
+Stop-ScheduledTask -TaskName "__TASK__" -ErrorAction SilentlyContinue
+for ($i=0; $i -lt 10; $i++) { if (-not (Get-Process mesh-bridge -ErrorAction SilentlyContinue)) { break }; Start-Sleep 1 }
+Get-Process mesh-bridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+$out = python "$root\.agents\skills\bridge-build\scripts\bridge_build.py" --prebuilt "$dir\mesh-bridge-new.exe" --tag __TAG__ --commit __COMMIT__ --json 2>&1
+Log "bridge_build: $out"
+Start-ScheduledTask -TaskName "__TASK__"
+$ready = $false
+for ($i=0; $i -lt 30; $i++) {
+  python -c "from bot.mesh import LocalDaemonClient; import os,sys; from dotenv import load_dotenv; load_dotenv('.env'); sys.exit(0 if LocalDaemonClient(int(os.getenv('TAILCAT_CONTROL_PORT') or 19102)).hello(timeout=2) else 1)" 2>$null
+  if ($LASTEXITCODE -eq 0) { $ready=$true; break }; Start-Sleep 1
+}
+if ($ready) {
+  python -c "from pathlib import Path; from bot.mesh.store import LocalMaintenanceBeacon; LocalMaintenanceBeacon(Path('.mesh/bridge_maintenance.json')).clear()" 2>&1 | Out-File $log -Append -Encoding utf8
+  Log "SUCCESS control port ready"
+} else { Log "WARNING control port not ready within 30s" }
+Log ("version: " + (& "$root\bin\mesh-bridge.exe" version 2>&1))
+Unregister-ScheduledTask -TaskName "__UPTASK__" -Confirm:$false -ErrorAction SilentlyContinue
+Log "Done"
+PS
+  subst "$STAGE/apply_upgrade.ps1"
+}
+
+gen_rollback_applier() {  # restore the .old binary kept by bridge_build install
+  cat > "$STAGE/apply_rollback.ps1" <<'PS'
+$ErrorActionPreference = "Continue"
+$root = "__ROOT__"; Set-Location $root; $log = "__DIR__\rollback.log"
+function Log($m) { "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m" | Out-File $log -Append -Encoding utf8 }
+Log "detached rollback start"
+python -c "from pathlib import Path; from bot.mesh.store import LocalMaintenanceBeacon; LocalMaintenanceBeacon(Path('.mesh/bridge_maintenance.json')).mark(120)" 2>&1 | Out-File $log -Append -Encoding utf8
+Stop-ScheduledTask -TaskName "__TASK__" -ErrorAction SilentlyContinue
+for ($i=0; $i -lt 10; $i++) { if (-not (Get-Process mesh-bridge -ErrorAction SilentlyContinue)) { break }; Start-Sleep 1 }
+Get-Process mesh-bridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+Copy-Item "__BIN__.old" "__BIN__" -Force
+Start-ScheduledTask -TaskName "__TASK__"
+$ready = $false
+for ($i=0; $i -lt 30; $i++) {
+  python -c "from bot.mesh import LocalDaemonClient; import os,sys; from dotenv import load_dotenv; load_dotenv('.env'); sys.exit(0 if LocalDaemonClient(int(os.getenv('TAILCAT_CONTROL_PORT') or 19102)).hello(timeout=2) else 1)" 2>$null
+  if ($LASTEXITCODE -eq 0) { $ready=$true; break }; Start-Sleep 1
+}
+if ($ready) { python -c "from pathlib import Path; from bot.mesh.store import LocalMaintenanceBeacon; LocalMaintenanceBeacon(Path('.mesh/bridge_maintenance.json')).clear()" 2>&1 | Out-File $log -Append -Encoding utf8; Log "ROLLBACK SUCCESS" } else { Log "ROLLBACK WARNING not ready" }
+Unregister-ScheduledTask -TaskName "__RBTASK__" -Confirm:$false -ErrorAction SilentlyContinue
+Log "Done"
+PS
+  subst "$STAGE/apply_rollback.ps1"
+}
+
+gen_trigger() {  # $1=applier filename, $2=task name, $3=output file ; register+start detached
+  cat > "$3" <<PS
+\$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$WIN_DIR\\$1"' -WorkingDirectory '$WIN_ROOT'
+\$p = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
+\$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '$2' -Action \$a -Principal \$p -Settings \$s -Force | Out-Null
+Start-ScheduledTask -TaskName '$2'
+Write-Output 'TASK_TRIGGERED $2'
+PS
+}
+
+sftp_put() {  # transfer staged files to Windows via SFTP-over-mesh
+  log "Windows: SFTP transfer -> $WIN_DIR"
   run "sftp -i '$SSH_KEY' -o ProxyCommand=\"'$MAC_BIN' --client-key '$CLIENT_KEY' ssh -i '$SSH_KEY' $WIN_HOST\" -b - '$WIN_HOST' <<'SFTP'
-put '$STAGE/mesh-bridge.exe' '$WIN_BIN.new'
+put '$STAGE/mesh-bridge.exe' '$WIN_DIR\\mesh-bridge-new.exe'
+put '$STAGE/$1' '$WIN_DIR\\$1'
 SFTP"
 }
+
 deploy_win() {
   log "Windows: current=$(win_version)"
-  transfer_win
-  rps_write "Copy-Item '$WIN_BIN' '$WIN_BIN.prev' -Force; Move-Item '$WIN_BIN.new' '$WIN_BIN' -Force; Stop-ScheduledTask -TaskName '$WIN_TASK'; Start-Sleep 2; Start-ScheduledTask -TaskName '$WIN_TASK'"
-  sleep 5
-  log "Windows: new=$(win_version)"
+  gen_applier
+  gen_trigger "apply_upgrade.ps1" "$WIN_UPGRADE_TASK" "$STAGE/trigger_upgrade.ps1"
+  sftp_put "apply_upgrade.ps1"
+  # Register+start returns immediately; the applier runs detached and survives
+  # the SSH session dropping when it stops the bridge.
+  rps_write_file "$STAGE/trigger_upgrade.ps1"
+  log "Windows: detached upgrade task triggered; applier installs + restarts locally"
 }
 rollback_win() {
-  log "Windows: rolling back"
-  rps_write "Move-Item '$WIN_BIN.prev' '$WIN_BIN' -Force; Stop-ScheduledTask -TaskName '$WIN_TASK'; Start-Sleep 2; Start-ScheduledTask -TaskName '$WIN_TASK'"
+  log "Windows: rolling back (detached)"
+  gen_rollback_applier
+  gen_trigger "apply_rollback.ps1" "$WIN_ROLLBACK_TASK" "$STAGE/trigger_rollback.ps1"
+  sftp_put "apply_rollback.ps1"
+  rps_write_file "$STAGE/trigger_rollback.ps1"
 }
 
 # ---- rolling sequence --------------------------------------------------------
@@ -145,4 +243,5 @@ main() {
     exit 1
   fi
 }
-main
+# Run only when executed directly; allow sourcing for dry inspection/testing.
+if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then main; fi
