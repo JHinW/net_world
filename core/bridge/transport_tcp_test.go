@@ -1069,3 +1069,137 @@ func TestTCPTransportColdStartUsesFullCallerBudget(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+// A client that keeps failing dials with no live streams (e.g. the remote node
+// restarted) must be recreated so the pool self-heals.
+func TestTCPTransportHealsDeadClient(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	dead := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return nil, errors.New("peer restarted")
+	}}
+	live := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return tcpNewTestConn(), nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		if created.Add(1) == 1 {
+			return dead, nil
+		}
+		return live, nil
+	})
+	d.healFailureThreshold = 2
+	for i := 0; i < 2; i++ {
+		if conn, err := d.DialTCP(t.Context(), target); conn != nil || err == nil {
+			t.Fatal("expected failed dial")
+		}
+	}
+	if dead.closes.Load() != 0 {
+		t.Fatal("client closed before failure threshold reached")
+	}
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatalf("healed dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if created.Load() != 2 || dead.closes.Load() != 1 {
+		t.Fatalf("dead client not recreated: created=%d dead.closes=%d", created.Load(), dead.closes.Load())
+	}
+}
+
+// Healing must never tear down a client that still owns a live stream.
+func TestTCPTransportHealNeverKillsActiveStream(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(_ context.Context, port uint16) (net.Conn, error) {
+		if port == 8080 {
+			return tcpNewTestConn(), nil
+		}
+		return nil, errors.New("dead")
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		return client, nil
+	})
+	d.healFailureThreshold = 2
+	stream, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := TransportTarget{Node: target.Node, Port: 9001}
+	for i := 0; i < 3; i++ {
+		if conn, err := d.DialTCP(t.Context(), other); conn != nil || err == nil {
+			t.Fatal("expected failed dial")
+		}
+	}
+	if created.Load() != 1 || client.closes.Load() != 0 {
+		t.Fatal("healing recreated client while a stream was live")
+	}
+	_ = stream.Close()
+	if conn, err := d.DialTCP(t.Context(), other); conn != nil || err == nil {
+		t.Fatal("expected failed dial")
+	}
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatalf("dial after stream closed failed: %v", err)
+	}
+	_ = conn.Close()
+	if created.Load() != 2 {
+		t.Fatalf("client not recreated after stream closed: created=%d", created.Load())
+	}
+}
+
+// A single transient failure below the threshold must not recreate the client.
+func TestTCPTransportNoHealBelowThreshold(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return nil, errors.New("transient")
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		return client, nil
+	})
+	d.healFailureThreshold = 3
+	if conn, err := d.DialTCP(t.Context(), target); conn != nil || err == nil {
+		t.Fatal("expected failed dial")
+	}
+	if created.Load() != 1 || client.closes.Load() != 0 {
+		t.Fatal("single failure triggered recreation")
+	}
+}
+
+// Concurrent dials across a dead->live client transition must converge without
+// races or panics (validated under -race).
+func TestTCPTransportConcurrentHealConverges(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		n := created.Add(1)
+		return &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+			if n == 1 {
+				return nil, errors.New("dead")
+			}
+			return tcpNewTestConn(), nil
+		}}, nil
+	})
+	d.healFailureThreshold = 2
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				conn, err := d.DialTCP(t.Context(), target)
+				if err == nil {
+					ok.Add(1)
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if ok.Load() == 0 || created.Load() < 2 {
+		t.Fatalf("concurrent heal did not converge: ok=%d created=%d", ok.Load(), created.Load())
+	}
+}
