@@ -64,7 +64,8 @@ STAGE="$(mktemp -d)/nw-upgrade"; mkdir -p "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
 redact() { sed -E 's/tc[A-Za-z0-9_-]{20,}/<tc-addr>/g'; }
 log() { print -r -- "[upgrade] $*" | redact; }
-run() { if [ "$APPLY" = 1 ]; then eval "$@"; else log "DRY-RUN: $*"; fi; }
+# Redact command output too (e.g. sftp host-key warnings echo the raw tc address).
+run() { if [ "$APPLY" = 1 ]; then eval "$@" 2>&1 | redact; else log "DRY-RUN: $*"; fi; }
 
 # remote PowerShell helper (read-only unless --apply gates the caller)
 rps_stream() { REMOTE_TIMEOUT="${REMOTE_TIMEOUT:-60}" python3 -I "$REMOTE_PS"; }
