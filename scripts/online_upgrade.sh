@@ -39,7 +39,10 @@ WIN_DIR="${WIN_DIR:-$WIN_ROOT\\.mesh\\relay-migration-20261223}"
 WIN_TASK="${WIN_TASK:-SunriseZeroMeshBridge}"
 WIN_UPGRADE_TASK="${WIN_UPGRADE_TASK:-SunriseZeroMeshBridgeUpgradeOnce}"
 WIN_ROLLBACK_TASK="${WIN_ROLLBACK_TASK:-SunriseZeroMeshBridgeRollbackOnce}"
-WIN_HOST="${WIN_HOST:-admin@jhinw-pc}"          # resolved via mesh, not DNS
+# mesh ssh requires the raw tc address, not the alias; derive it from the peer
+# registry (never logged — redacted below). Override WIN_HOST to bypass.
+WIN_TC="$(sed -n 's/^TAILCAT_GATEWAY_PEERS=//p' "$LARK/.env" 2>/dev/null | tr ',' '\n' | sed -n 's/^win=//p' | head -1)"
+WIN_HOST="${WIN_HOST:-admin@$WIN_TC}"
 SSH_KEY="${SSH_KEY:-$LARK/.mesh/ssh_id_ed25519}"
 CLIENT_KEY="${CLIENT_KEY:-$LARK/.mesh/jhinw.local.client.private.json}"
 REMOTE_PS="${REMOTE_PS:-$LARK/.mesh/relay-migration-20261223/remote_ps.py}"
@@ -59,7 +62,8 @@ for a in "$@"; do [ "$prev" = "--ref" ] && REF="$a"; prev="$a"; done
 
 STAGE="$(mktemp -d)/nw-upgrade"; mkdir -p "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
-log() { print -r -- "[upgrade] $*"; }
+redact() { sed -E 's/tc[A-Za-z0-9_-]{20,}/<tc-addr>/g'; }
+log() { print -r -- "[upgrade] $*" | redact; }
 run() { if [ "$APPLY" = 1 ]; then eval "$@"; else log "DRY-RUN: $*"; fi; }
 
 # remote PowerShell helper (read-only unless --apply gates the caller)
@@ -88,8 +92,8 @@ build() {
   COMMIT="$(git -C "$REPO" rev-parse "$REF")"
   local short="${COMMIT:0:7}"
   if [ "$APPLY" = 1 ]; then
-    ( cd "$REPO" && GOOS=darwin GOARCH=arm64 go build -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge-darwin" . )
-    ( cd "$REPO" && GOOS=windows GOARCH=amd64 go build -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge.exe" . )
+    ( cd "$REPO" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge-darwin" . )
+    ( cd "$REPO" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-X main.buildVersion=${VER}+${short}" -o "$STAGE/mesh-bridge.exe" . )
     log "built: $(ls -lh "$STAGE" | grep mesh-bridge | awk '{print $9, $5}')"
   else
     log "DRY-RUN: would build darwin/arm64 + windows/amd64 (version ${VER}+${short})"
@@ -200,12 +204,14 @@ Write-Output 'TASK_TRIGGERED $2'
 PS
 }
 
-sftp_put() {  # transfer staged files to Windows via SFTP-over-mesh
+sftp_put() {  # transfer staged files to Windows via SFTP-over-mesh (connect tunnel)
+  local rel="${WIN_DIR##*\\}"   # remote path relative to the SFTP CWD (.mesh)
+  cat > "$STAGE/sftp_batch.txt" <<SFTP
+put $STAGE/mesh-bridge.exe $rel/mesh-bridge-new.exe
+put $STAGE/$1 $rel/$1
+SFTP
   log "Windows: SFTP transfer -> $WIN_DIR"
-  run "sftp -i '$SSH_KEY' -o ProxyCommand=\"'$MAC_BIN' --client-key '$CLIENT_KEY' ssh -i '$SSH_KEY' $WIN_HOST\" -b - '$WIN_HOST' <<'SFTP'
-put '$STAGE/mesh-bridge.exe' '$WIN_DIR\\mesh-bridge-new.exe'
-put '$STAGE/$1' '$WIN_DIR\\$1'
-SFTP"
+  run "sftp -i '$SSH_KEY' -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o ProxyCommand=\"'$MAC_BIN' --client-key '$CLIENT_KEY' connect '$WIN_TC' 22\" -b '$STAGE/sftp_batch.txt' 'admin@$WIN_TC'"
 }
 
 deploy_win() {
