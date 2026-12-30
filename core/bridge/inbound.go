@@ -167,8 +167,16 @@ func (g *InboundGateway) Start(ctx context.Context) (tailcat.Addr, error) {
 			Region:              reg,
 			ServedTCPPorts:      servedPorts,
 		}
-		for _, k := range allowedClients {
-			srv.AddAllowedClient(k)
+		// tailcat v0.8.0 replaced AddAllowedClient with the AllowClient hook.
+		// Only install it when a whitelist exists: a nil hook allows all
+		// (matching the old empty-list behavior), whereas an empty KeySet
+		// would reject every client.
+		if len(allowedClients) > 0 {
+			var allow tailcat.KeySet
+			for _, k := range allowedClients {
+				allow.Add(k)
+			}
+			srv.AllowClient = allow.Contains
 		}
 
 		var builtinSSHHandler func(net.Conn)

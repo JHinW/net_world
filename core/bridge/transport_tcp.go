@@ -35,7 +35,10 @@ type tailcatTCPClient interface {
 	Close() error
 }
 
-const defaultWarmDialTimeout = 3 * time.Second
+const (
+	defaultWarmDialTimeout      = 3 * time.Second
+	defaultHealFailureThreshold = 3
+)
 
 type tcpTransportPeer struct {
 	candidates []tailcat.Addr
@@ -43,17 +46,25 @@ type tcpTransportPeer struct {
 }
 
 type tcpTransportCandidate struct {
-	gate   chan struct{}
-	warm   atomic.Bool      // set true once client is created and has completed a dial
-	client tailcatTCPClient // written once under gate before warm=true; closed after dials.Wait
+	// mu protects admission and result accounting. No SDK call holds mu.
+	// One cold dial owns client exclusively, or warm dials share it read-only.
+	mu       sync.Mutex
+	client   tailcatTCPClient
+	warm     bool
+	inFlight int
+	ready    chan struct{} // lazy notification for cold startup or warm drain
+	failures int
+	stale    bool
+	active   atomic.Int32 // includes successes awaiting publication in d.streams
 }
 
-// TailcatTCPDialer owns a bounded, non-evicting peer pool. Clients (including
-// unsuccessful startup attempts) live until Close, allowing SDK startup retries
-// without ever tearing down an existing stream on a failed port dial.
-// Cold startup is serialized per candidate; once warm, port dials run
-// concurrently so a single hung dial never stalls other streams to the same
-// peer. It must be constructed with NewTailcatTCPDialer and must not be copied.
+// TailcatTCPDialer owns a bounded peer pool. Cold startup is serialized per
+// candidate; once warm, port dials run concurrently so a single hung dial never
+// stalls other streams to the same peer. A client that keeps failing dials with
+// no live streams is treated as dead (e.g. the remote node restarted) and
+// recreated on the next dial, so the pool self-heals without tearing down any
+// established stream. It must be constructed with NewTailcatTCPDialer and must
+// not be copied.
 type TailcatTCPDialer struct {
 	mu         sync.Mutex
 	maxPeers   int
@@ -69,9 +80,10 @@ type TailcatTCPDialer struct {
 
 	// Tests may replace these before use. Factories must not perform network
 	// I/O; client startup belongs in the context-bounded DialTCPPort call.
-	newClient       func(tailcat.Addr) (tailcatTCPClient, error)
-	warmDialTimeout time.Duration
-	vault           *identity.IdentityVault
+	newClient            func(tailcat.Addr) (tailcatTCPClient, error)
+	warmDialTimeout      time.Duration
+	healFailureThreshold int
+	vault                *identity.IdentityVault
 }
 
 var _ TCPDialer = (*TailcatTCPDialer)(nil)
@@ -86,15 +98,16 @@ func NewTailcatTCPDialer(vault *identity.IdentityVault, maxPeers int) *TailcatTC
 	config := *vault
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &TailcatTCPDialer{
-		maxPeers:        max(1, maxPeers),
-		peers:           make(map[string]*tcpTransportPeer),
-		candidates:      make(map[tailcat.Addr]*tcpTransportCandidate),
-		streams:         make(map[*tcpTransportConn]struct{}),
-		ctx:             ctx,
-		cancel:          cancel,
-		closeDone:       make(chan struct{}),
-		warmDialTimeout: defaultWarmDialTimeout,
-		vault:           &config,
+		maxPeers:             max(1, maxPeers),
+		peers:                make(map[string]*tcpTransportPeer),
+		candidates:           make(map[tailcat.Addr]*tcpTransportCandidate),
+		streams:              make(map[*tcpTransportConn]struct{}),
+		ctx:                  ctx,
+		cancel:               cancel,
+		closeDone:            make(chan struct{}),
+		warmDialTimeout:      defaultWarmDialTimeout,
+		healFailureThreshold: defaultHealFailureThreshold,
+		vault:                &config,
 	}
 	d.newClient = func(addr tailcat.Addr) (tailcatTCPClient, error) {
 		return d.vault.NewCandidateClient(addr, key.NewNode(), logger.Discard), nil
@@ -204,19 +217,6 @@ func (d *TailcatTCPDialer) DialTCP(ctx context.Context, target TransportTarget) 
 	}
 }
 
-func tcpAcquire(ctx context.Context, gate chan struct{}) error {
-	select {
-	case gate <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-gate
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 func (d *TailcatTCPDialer) dialPeer(ctx context.Context, peer *tcpTransportPeer, port uint16) (net.Conn, error) {
 	preferred := int(peer.preferred.Load())
 	order := make([]int, 0, len(peer.candidates))
@@ -241,7 +241,7 @@ func (d *TailcatTCPDialer) dialPeer(ctx context.Context, peer *tcpTransportPeer,
 				attemptCtx, cancel = context.WithTimeout(ctx, budget)
 			}
 		}
-		conn, err := d.dialCandidate(attemptCtx, peer.candidates[index], port)
+		stream, err := d.dialCandidate(attemptCtx, peer.candidates[index], port)
 		cancel()
 		if err != nil {
 			lastErr = err
@@ -250,10 +250,9 @@ func (d *TailcatTCPDialer) dialPeer(ctx context.Context, peer *tcpTransportPeer,
 		d.mu.Lock()
 		if d.closed || ctx.Err() != nil {
 			d.mu.Unlock()
-			_ = conn.Close()
+			_ = stream.Close() // also release the unpublished reservation
 			return nil, d.dialError(ctx, net.ErrClosed)
 		}
-		stream := &tcpTransportConn{Conn: conn, owner: d}
 		d.streams[stream] = struct{}{}
 		d.mu.Unlock()
 		peer.preferred.Store(int32(index))
@@ -266,42 +265,113 @@ func (d *TailcatTCPDialer) getCandidate(addr tailcat.Addr) *tcpTransportCandidat
 	d.mu.Lock()
 	candidate := d.candidates[addr]
 	if candidate == nil {
-		candidate = &tcpTransportCandidate{gate: make(chan struct{}, 1)}
+		candidate = &tcpTransportCandidate{}
 		d.candidates[addr] = candidate
 	}
 	d.mu.Unlock()
 	return candidate
 }
 
-func (d *TailcatTCPDialer) dialCandidate(ctx context.Context, addr tailcat.Addr, port uint16) (net.Conn, error) {
-	candidate := d.getCandidate(addr)
-	if candidate.warm.Load() {
-		return d.dialWarmCandidate(ctx, candidate.client, port)
-	}
-	// Serialize cold startup per candidate across all raw addresses that share
-	// it. Only one live client is created and warmed per candidate.
-	if err := tcpAcquire(ctx, candidate.gate); err != nil {
-		return nil, err
-	}
-	if candidate.warm.Load() {
-		<-candidate.gate
-		return d.dialWarmCandidate(ctx, candidate.client, port)
-	}
-	defer func() { <-candidate.gate }()
-	if candidate.client == nil {
-		client, err := d.newClient(addr)
-		// Retain even a partially constructed client for safe shutdown.
-		candidate.client = client
-		if err != nil || client == nil {
-			return nil, errors.New("TCP transport client creation failed")
+// beginDial admits concurrent warm calls or a single cold call. A stale
+// candidate drains existing calls first. Waiting consumes only this attempt's
+// budget, and a timed-out waiter never contributes a dial failure.
+func (c *tcpTransportCandidate) beginDial(ctx context.Context) (warm bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
+		warm = c.warm && !c.stale
+		if warm || c.inFlight == 0 {
+			c.inFlight++
+			return warm, nil
+		}
+		if c.ready == nil {
+			c.ready = make(chan struct{})
+		}
+		ready := c.ready
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-ready:
+		}
+		c.mu.Lock()
 	}
-	conn, err := d.dialClientOnce(ctx, candidate.client, port)
+}
+
+func (d *TailcatTCPDialer) dialCandidate(ctx context.Context, addr tailcat.Addr, port uint16) (*tcpTransportConn, error) {
+	c := d.getCandidate(addr)
+	warm, err := c.beginDial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	candidate.warm.Store(true)
-	return conn, nil
+
+	if !warm {
+		err = d.prepareColdClient(ctx, c, addr)
+	}
+	var conn net.Conn
+	attempted := err == nil
+	if attempted {
+		if warm {
+			conn, err = d.dialWarmCandidate(ctx, c.client, port)
+		} else {
+			conn, err = d.dialClientOnce(ctx, c.client, port)
+		}
+	}
+
+	// Publish the result and reserve a successful stream before yielding
+	// the in-flight slot. No healer can observe a gap between the two.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var stream *tcpTransportConn
+	if err == nil {
+		c.active.Add(1)
+		c.warm = true
+		c.failures = 0
+		c.stale = false
+		stream = &tcpTransportConn{Conn: conn, owner: d, candidate: c}
+	} else if attempted {
+		c.failures++
+		if c.failures >= max(1, d.healFailureThreshold) && c.active.Load() == 0 {
+			c.stale = true
+		}
+	}
+	c.inFlight--
+	if c.ready != nil && (c.inFlight == 0 || err == nil) {
+		close(c.ready)
+		c.ready = nil
+	}
+	return stream, err
+}
+
+// Only the exclusive cold caller can replace client. Waiters can still
+// observe their own deadlines while SDK Close or DialTCPPort is blocked.
+func (d *TailcatTCPDialer) prepareColdClient(ctx context.Context, c *tcpTransportCandidate, addr tailcat.Addr) error {
+	c.mu.Lock()
+	var retired tailcatTCPClient
+	if c.stale && c.active.Load() == 0 {
+		retired, c.client = c.client, nil
+		c.warm = false
+		c.stale = false
+		c.failures = 0
+	}
+	c.mu.Unlock()
+	if retired != nil {
+		_ = retired.Close()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.client == nil {
+		client, err := d.newClient(addr)
+		// Retain even a partially constructed client for safe shutdown.
+		c.client = client
+		if err != nil || client == nil {
+			return errors.New("TCP transport client creation failed")
+		}
+	}
+	return nil
 }
 
 func (d *TailcatTCPDialer) dialWarmCandidate(ctx context.Context, client tailcatTCPClient, port uint16) (net.Conn, error) {
@@ -470,9 +540,10 @@ func tcpSafeError(message string, err error) error {
 
 type tcpTransportConn struct {
 	net.Conn
-	owner    *TailcatTCPDialer
-	close    sync.Once
-	closeErr error
+	owner     *TailcatTCPDialer
+	candidate *tcpTransportCandidate
+	close     sync.Once
+	closeErr  error
 }
 
 func (c *tcpTransportConn) Read(b []byte) (int, error) {
@@ -488,6 +559,9 @@ func (c *tcpTransportConn) Write(b []byte) (int, error) {
 func (c *tcpTransportConn) Close() error {
 	c.close.Do(func() {
 		c.closeErr = tcpSafeError("TCP transport stream close failed", c.Conn.Close())
+		if c.candidate != nil {
+			c.candidate.active.Add(-1)
+		}
 		c.owner.mu.Lock()
 		delete(c.owner.streams, c)
 		c.owner.mu.Unlock()

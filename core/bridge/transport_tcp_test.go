@@ -1069,3 +1069,346 @@ func TestTCPTransportColdStartUsesFullCallerBudget(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+// A client that keeps failing dials with no live streams (e.g. the remote node
+// restarted) must be recreated so the pool self-heals.
+func TestTCPTransportHealsDeadClient(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	dead := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return nil, errors.New("peer restarted")
+	}}
+	live := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return tcpNewTestConn(), nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		if created.Add(1) == 1 {
+			return dead, nil
+		}
+		return live, nil
+	})
+	d.healFailureThreshold = 2
+	for i := 0; i < 2; i++ {
+		if conn, err := d.DialTCP(t.Context(), target); conn != nil || err == nil {
+			t.Fatal("expected failed dial")
+		}
+	}
+	if dead.closes.Load() != 0 {
+		t.Fatal("client closed before failure threshold reached")
+	}
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatalf("healed dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if created.Load() != 2 || dead.closes.Load() != 1 {
+		t.Fatalf("dead client not recreated: created=%d dead.closes=%d", created.Load(), dead.closes.Load())
+	}
+}
+
+// Healing must never tear down a client that still owns a live stream.
+func TestTCPTransportHealNeverKillsActiveStream(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(_ context.Context, port uint16) (net.Conn, error) {
+		if port == 8080 {
+			return tcpNewTestConn(), nil
+		}
+		return nil, errors.New("dead")
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		return client, nil
+	})
+	d.healFailureThreshold = 2
+	stream, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := TransportTarget{Node: target.Node, Port: 9001}
+	for i := 0; i < 3; i++ {
+		if conn, err := d.DialTCP(t.Context(), other); conn != nil || err == nil {
+			t.Fatal("expected failed dial")
+		}
+	}
+	if created.Load() != 1 || client.closes.Load() != 0 {
+		t.Fatal("healing recreated client while a stream was live")
+	}
+	_ = stream.Close()
+	if conn, err := d.DialTCP(t.Context(), other); conn != nil || err == nil {
+		t.Fatal("expected failed dial")
+	}
+	conn, err := d.DialTCP(t.Context(), target)
+	if err != nil {
+		t.Fatalf("dial after stream closed failed: %v", err)
+	}
+	_ = conn.Close()
+	if created.Load() != 2 {
+		t.Fatalf("client not recreated after stream closed: created=%d", created.Load())
+	}
+}
+
+// A single transient failure below the threshold must not recreate the client.
+func TestTCPTransportNoHealBelowThreshold(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		return nil, errors.New("transient")
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		created.Add(1)
+		return client, nil
+	})
+	d.healFailureThreshold = 3
+	if conn, err := d.DialTCP(t.Context(), target); conn != nil || err == nil {
+		t.Fatal("expected failed dial")
+	}
+	if created.Load() != 1 || client.closes.Load() != 0 {
+		t.Fatal("single failure triggered recreation")
+	}
+}
+
+// Concurrent dials across a dead->live client transition must converge without
+// races or panics (validated under -race).
+func TestTCPTransportConcurrentHealConverges(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	var created atomic.Int32
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+		n := created.Add(1)
+		return &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+			if n == 1 {
+				return nil, errors.New("dead")
+			}
+			return tcpNewTestConn(), nil
+		}}, nil
+	})
+	d.healFailureThreshold = 2
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				conn, err := d.DialTCP(t.Context(), target)
+				if err == nil {
+					ok.Add(1)
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if ok.Load() == 0 || created.Load() < 2 {
+		t.Fatalf("concurrent heal did not converge: ok=%d created=%d", ok.Load(), created.Load())
+	}
+}
+
+// Stop at the exact dialCandidate -> dialPeer handoff. The connection is real
+// but d.streams does not yet contain it. A failure and another dial must not
+// retire its client. Exercise both cold and warm successes.
+func TestTCPTransportHealBeforePublication(t *testing.T) {
+	for _, mode := range []string{"cold", "warm"} {
+		t.Run(mode, func(t *testing.T) {
+			target := tcpTestTarget(t, 1)
+			var created atomic.Int32
+			first := &tcpTestClient{dial: func(_ context.Context, port uint16) (net.Conn, error) {
+				if port != target.Port {
+					return nil, errors.New("failed probe")
+				}
+				return tcpNewTestConn(), nil
+			}}
+			d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) {
+				if created.Add(1) == 1 {
+					return first, nil
+				}
+				return &tcpTestClient{dial: first.dial}, nil
+			})
+			d.healFailureThreshold = 1
+			addrs, err := d.validateTarget(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dialAndClose := func() {
+				t.Helper()
+				conn, err := d.DialTCP(t.Context(), target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.Close()
+			}
+			fail := func() {
+				t.Helper()
+				other := TransportTarget{Node: target.Node, Port: 9001}
+				if conn, err := d.DialTCP(t.Context(), other); conn != nil || err == nil {
+					t.Fatal("expected probe failure")
+				}
+			}
+			if mode == "warm" {
+				dialAndClose()
+			}
+			pending, err := d.dialCandidate(t.Context(), addrs[0], target.Port)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pending.Close()
+			fail()
+			dialAndClose()
+			if first.closes.Load() != 0 || created.Load() != 1 {
+				t.Fatal("healer retired a client with an unpublished stream")
+			}
+			c := d.getCandidate(addrs[0])
+			if got := c.active.Load(); got != 1 {
+				t.Fatalf("active before publication = %d, want 1", got)
+			}
+			// A canceled handoff must release exactly once, before registration.
+			_ = pending.Close()
+			_ = pending.Close()
+			if got := c.active.Load(); got != 0 {
+				t.Fatalf("active after rollback = %d, want 0", got)
+			}
+			fail()
+			dialAndClose()
+			if first.closes.Load() != 1 || created.Load() != 2 {
+				t.Fatal("healing did not resume after the reservation was released")
+			}
+		})
+	}
+}
+
+// Hold the primary across the entire second request. In the cold case the
+// waiter needs admission, in the stale case it needs existing dials to drain.
+// Only a context-aware wait can spend the remaining budget on the fallback.
+func TestTCPTransportCandidateWaitReservesFailover(t *testing.T) {
+	for _, mode := range []string{"cold", "stale"} {
+		t.Run(mode, func(t *testing.T) {
+			multi := tcpTestTarget(t, 2)
+			addrs, err := (&identity.IdentityVault{}).ParseCandidateAddrs(multi.Node)
+			if err != nil || len(addrs) != 2 {
+				t.Fatalf("expected two candidates, got %d, err=%v", len(addrs), err)
+			}
+			single := TransportTarget{Node: string(addrs[0]), Port: multi.Port}
+			started, release := make(chan struct{}), make(chan struct{})
+			primary := &tcpTestClient{dial: func(_ context.Context, port uint16) (net.Conn, error) {
+				switch port {
+				case 9001:
+					close(started)
+					<-release
+				case 9002:
+					return nil, errors.New("mark stale")
+				}
+				return tcpNewTestConn(), nil
+			}}
+			fallback := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+				return tcpNewTestConn(), nil
+			}}
+			d := tcpTestDialer(t, 2, func(addr tailcat.Addr) (tailcatTCPClient, error) {
+				if addr == addrs[0] {
+					return primary, nil
+				}
+				return fallback, nil
+			})
+			d.healFailureThreshold = 1
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			if mode == "stale" {
+				warm, err := d.DialTCP(t.Context(), single)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = warm.Close()
+			}
+			held := make(chan tcpDialResult, 1)
+			go func() {
+				conn, err := d.DialTCP(t.Context(), TransportTarget{Node: single.Node, Port: 9001})
+				held <- tcpDialResult{conn, err}
+			}()
+			tcpAwait(t, started)
+			if mode == "stale" {
+				probe := TransportTarget{Node: single.Node, Port: 9002}
+				probeCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if _, err := d.DialTCP(probeCtx, probe); err == nil || probeCtx.Err() != nil {
+					t.Fatal("warm probe should fail immediately while another dial is running")
+				}
+			}
+			before := primary.calls.Load()
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			conn, err := d.DialTCP(ctx, multi)
+			if err != nil {
+				t.Fatalf("primary wait consumed fallback budget: %v", err)
+			}
+			_ = conn.Close()
+			if primary.calls.Load() != before || primary.closes.Load() != 0 || fallback.calls.Load() != 1 {
+				t.Fatal("waiter touched the busy primary or skipped the fallback")
+			}
+			unblock()
+			r := tcpAwait(t, held)
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			_ = r.conn.Close()
+			// A late warm success must clear any stale decision made while
+			// it was in flight. No timed-out waiter should retire this client.
+			next, err := d.DialTCP(t.Context(), single)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = next.Close()
+			if primary.closes.Load() != 0 || primary.closeRace.Load() || primary.calls.Load() != before+1 {
+				t.Fatal("successful primary was retired or dialed by an expired waiter")
+			}
+		})
+	}
+}
+
+// Hold d.mu after the SDK starts, so dialPeer cannot publish the result.
+// Cancel only once the stream owns a reservation. Calling dialPeer directly
+// lets us wait for the worker itself, not just DialTCP's outer select.
+func TestTCPTransportCancelBeforePublication(t *testing.T) {
+	target := tcpTestTarget(t, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	raw := tcpNewTestConn()
+	client := &tcpTestClient{dial: func(context.Context, uint16) (net.Conn, error) {
+		close(started)
+		<-release
+		return raw, nil
+	}}
+	d := tcpTestDialer(t, 1, func(tailcat.Addr) (tailcatTCPClient, error) { return client, nil })
+	addrs, err := d.validateTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := d.getCandidate(addrs[0])
+	peer := &tcpTransportPeer{candidates: addrs}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	done := make(chan tcpDialResult, 1)
+	d.dials.Add(1)
+	go func() {
+		defer d.dials.Done()
+		conn, err := d.dialPeer(ctx, peer, target.Port)
+		done <- tcpDialResult{conn, err}
+	}()
+	tcpAwait(t, started)
+	d.mu.Lock()
+	unblock()
+	limit := time.Now().Add(time.Second)
+	for c.active.Load() == 0 && time.Now().Before(limit) {
+		time.Sleep(time.Millisecond)
+	}
+	reserved := c.active.Load()
+	cancel()
+	d.mu.Unlock()
+	r := tcpAwait(t, done)
+	if reserved != 1 || r.conn != nil || !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("reservation=%d conn=%v err=%v", reserved, r.conn, r.err)
+	}
+	if raw.closes.Load() != 1 || c.active.Load() != 0 || len(d.streams) != 0 {
+		t.Fatal("unpublished stream leaked, was closed twice or remained active")
+	}
+}
